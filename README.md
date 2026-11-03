@@ -77,6 +77,20 @@ The published PhysioNet dataset should be used as the primary source of data.
 
 The GitHub repository provides supplementary code and documentation. Availability of descriptive analysis code does not imply that all procedures used for microbiological sequencing, immunological assays, biochemical processing, or original dataset construction are reproducible from the files currently deposited here.
 
+# MicroNAV Original Study Protocol
+
+This directory contains the original MicroNAV study protocol, developed in March 2020 as part of a doctoral research project at Universidad de La Sabana, Colombia.
+
+The protocol is provided as supplementary methodological documentation to support transparency regarding the initial study design, eligibility criteria, biological sampling strategy, and planned laboratory procedures.
+
+**Important note:** This document represents the original study plan. Some procedures, study characteristics, or analytical approaches may have been modified during implementation. Therefore, the protocol should not be interpreted as an exact record of all procedures performed or as a complete description of the final released dataset.
+
+For information on the implemented methods, final cohort, available variables, and technical validation procedures, readers should consult the corresponding MicroNAV Data Descriptor and the dataset deposited in PhysioNet.
+
+**Dataset:** https://doi.org/10.13026/rtc6-cq72
+
+**Repository version:** 1.1.1
+
 ## Citation
 
 If you use the MicroNAV dataset, please cite the version-specific PhysioNet record:
