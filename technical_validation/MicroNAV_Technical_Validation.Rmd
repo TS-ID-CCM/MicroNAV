@@ -1,0 +1,5094 @@
+---
+title: "MicroNAV: Technical Validation and Cross-file Linkage"
+author: "Natalia Sanabria-Herrera"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+---
+
+This audit concerns PhysioNet MicroNAV version 1.1.1. All transformations are applied to analytical copies. The original files are not modified. Rendered reports and internal outputs may contain record-level information and must not be publicly distributed.
+
+```{r setup}
+# 1. Setup
+
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = TRUE,
+  message = FALSE
+)
+
+library(tidyverse)
+
+# Required inputs: authorised local copies of PhysioNet v1.1.1.
+input_files <- file.path("data_raw", c("MicroNAV_Dataset.csv",
+  "MicroNAV_Inflammatory.csv", "MicroNAV_OTU.csv",
+  "MicroNAV_Data_Dictionary.csv"))
+stopifnot(all(file.exists(input_files)))
+
+options(scipen = 999)
+
+dir.create("outputs", showWarnings = FALSE)
+
+R.version.string
+packageVersion("dplyr")
+packageVersion("readr")
+
+
+```
+
+```{r importacion}
+# 2. Import original PhysioNet files
+
+clinical_raw <- read_csv(
+  file.path("data_raw", "MicroNAV_Dataset.csv"),
+  col_types = cols(.default = col_character()),
+  name_repair = "minimal",
+  show_col_types = FALSE
+)
+
+inflammatory_raw <- read_csv(
+  file.path("data_raw", "MicroNAV_Inflammatory.csv"),
+  col_types = cols(.default = col_character()),
+  name_repair = "minimal",
+  show_col_types = FALSE
+)
+
+otu_raw <- read_csv(
+  file.path("data_raw", "MicroNAV_OTU.csv"),
+  col_types = cols(.default = col_character()),
+  name_repair = "minimal",
+  show_col_types = FALSE
+)
+
+dictionary_raw <- read_csv(
+  file.path("data_raw", "MicroNAV_Data_Dictionary.csv"),
+  col_types = cols(.default = col_character()),
+  name_repair = "minimal",
+  show_col_types = FALSE
+)
+
+```
+
+```{r Dataset_dimensions}
+# 3. Dataset dimensions
+
+dataset_dimensions <- tibble(
+  Dataset = c(
+    "Clinical",
+    "Inflammatory",
+    "OTU",
+    "Data dictionary"
+  ),
+  Rows = c(
+    nrow(clinical_raw),
+    nrow(inflammatory_raw),
+    nrow(otu_raw),
+    nrow(dictionary_raw)
+  ),
+  Columns = c(
+    ncol(clinical_raw),
+    ncol(inflammatory_raw),
+    ncol(otu_raw),
+    ncol(dictionary_raw)
+  )
+)
+
+print(dataset_dimensions)
+
+knitr::kable(
+  dataset_dimensions,
+  caption = "Dimensions of the original MicroNAV files"
+)
+
+```
+
+```{r duplicados}
+# 4. Duplicate column names
+
+check_duplicate_headers <- function(data, dataset_name) {
+
+  headers <- names(data)
+
+  duplicated_headers <- duplicated(headers) |
+    duplicated(headers, fromLast = TRUE)
+
+  tibble(
+    Dataset = dataset_name,
+    Column_position = which(duplicated_headers),
+    Column_name = headers[duplicated_headers]
+  )
+}
+
+duplicate_headers <- bind_rows(
+  check_duplicate_headers(clinical_raw, "Clinical"),
+  check_duplicate_headers(inflammatory_raw, "Inflammatory"),
+  check_duplicate_headers(otu_raw, "OTU"),
+  check_duplicate_headers(dictionary_raw, "Data dictionary")
+)
+
+print(duplicate_headers, n = Inf)
+
+```
+
+
+```{r potential_linkage}
+# 5. Identify potential linkage variables
+
+find_linkage_variables <- function(data, dataset_name) {
+
+  headers <- names(data)
+
+  selected <- grepl(
+    "patient|specimen|sample|tissue|wave|timepoint|date",
+    headers,
+    ignore.case = TRUE
+  )
+
+  tibble(
+    Dataset = dataset_name,
+    Column_position = which(selected),
+    Variable = headers[selected]
+  )
+}
+
+linkage_variables <- bind_rows(
+  find_linkage_variables(clinical_raw, "Clinical"),
+  find_linkage_variables(inflammatory_raw, "Inflammatory"),
+  find_linkage_variables(otu_raw, "OTU")
+)
+
+print(linkage_variables, n = Inf)
+
+```
+
+```{r detailed_duplicate_headers}
+# 6. Detailed audit of duplicate headers
+
+duplicate_headers_summary <- duplicate_headers %>%
+  mutate(
+    Column_name = if_else(
+      is.na(Column_name) | trimws(Column_name) == "",
+      "[EMPTY HEADER]",
+      Column_name
+    )
+  ) %>%
+  group_by(Dataset, Column_name) %>%
+  summarise(
+    N_positions = n(),
+    Positions = paste(Column_position, collapse = ", "),
+    .groups = "drop"
+  )
+
+print(
+  duplicate_headers_summary,
+  n = Inf,
+  width = Inf
+)
+```
+
+```{r empty_rows}
+# 7. Empty rows and columns
+
+is_blank <- function(x) {
+  is.na(x) | trimws(x) == ""
+}
+
+audit_empty_structure <- function(data, dataset_name) {
+
+  blank_matrix <- vapply(
+    data,
+    is_blank,
+    logical(nrow(data))
+  )
+
+  empty_rows <- rowSums(!blank_matrix) == 0
+
+  empty_columns <- colSums(!blank_matrix) == 0
+
+  tibble(
+    Dataset = dataset_name,
+    Original_rows = nrow(data),
+    Original_columns = ncol(data),
+    Empty_rows = sum(empty_rows),
+    Empty_columns = sum(empty_columns),
+    Non_empty_rows = sum(!empty_rows),
+    Non_empty_columns = sum(!empty_columns)
+  )
+}
+
+empty_structure_summary <- bind_rows(
+  audit_empty_structure(clinical_raw, "Clinical"),
+  audit_empty_structure(inflammatory_raw, "Inflammatory"),
+  audit_empty_structure(otu_raw, "OTU"),
+  audit_empty_structure(dictionary_raw, "Data dictionary")
+)
+
+print(
+  empty_structure_summary,
+  width = Inf
+)
+
+```
+
+```{r copias_analiticas}
+# 8. Create analytical copies
+
+prepare_dataset <- function(data) {
+
+  blank_matrix <- vapply(
+    data,
+    is_blank,
+    logical(nrow(data))
+  )
+
+  keep_rows <- rowSums(!blank_matrix) > 0
+
+  keep_columns <- colSums(!blank_matrix) > 0
+
+  clean <- as.data.frame(
+    data,
+    check.names = FALSE
+  )
+
+  clean <- clean[
+    keep_rows,
+    keep_columns,
+    drop = FALSE
+  ]
+
+  original_names <- names(data)[keep_columns]
+
+  repaired_names <- original_names
+
+  empty_names <- is.na(repaired_names) |
+    trimws(repaired_names) == ""
+
+  repaired_names[empty_names] <- paste0(
+    "unnamed_",
+    which(keep_columns)[empty_names]
+  )
+
+  repaired_names <- make.unique(
+    repaired_names,
+    sep = "__dup"
+  )
+
+  names(clean) <- repaired_names
+
+  header_map <- tibble(
+    Original_position = which(keep_columns),
+    Original_name = original_names,
+    Analytical_name = repaired_names
+  )
+
+  list(
+    data = as_tibble(clean),
+    header_map = header_map,
+    original_row_positions = which(keep_rows)
+  )
+}
+
+clinical_prepared <- prepare_dataset(clinical_raw)
+
+inflammatory_prepared <- prepare_dataset(
+  inflammatory_raw
+)
+
+otu_prepared <- prepare_dataset(otu_raw)
+
+clinical <- clinical_prepared$data
+
+inflammatory <- inflammatory_prepared$data
+
+otu <- otu_prepared$data
+
+# Dimensions after structural cleaning
+
+analytical_dimensions <- tibble(
+  Dataset = c("Clinical", "Inflammatory", "OTU"),
+  Rows = c(
+    nrow(clinical),
+    nrow(inflammatory),
+    nrow(otu)
+  ),
+  Columns = c(
+    ncol(clinical),
+    ncol(inflammatory),
+    ncol(otu)
+  )
+)
+
+print(analytical_dimensions)
+
+```
+
+```{r patient_level_linkage}
+# 9. Patient-level linkage audit
+
+clean_id <- function(x) {
+
+  x <- trimws(as.character(x))
+
+  x[x == ""] <- NA_character_
+
+  x
+}
+
+clinical_ids <- clean_id(clinical$patient_ID)
+
+inflammatory_ids <- clean_id(
+  inflammatory$patient_id
+)
+
+otu_ids <- clean_id(otu$patient_ID)
+
+patient_id_summary <- function(ids, dataset_name) {
+
+  valid_ids <- ids[!is.na(ids)]
+
+  tibble(
+    Dataset = dataset_name,
+    Total_rows = length(ids),
+    Missing_ID = sum(is.na(ids)),
+    Unique_patients = n_distinct(valid_ids),
+    Repeated_ID_rows = sum(duplicated(valid_ids))
+  )
+}
+
+patient_id_audit <- bind_rows(
+  patient_id_summary(clinical_ids, "Clinical"),
+  patient_id_summary(
+    inflammatory_ids,
+    "Inflammatory"
+  ),
+  patient_id_summary(otu_ids, "OTU")
+)
+
+print(patient_id_audit, width = Inf)
+
+```
+
+```{r Cross-file_patient_coverage}
+# 9.1 Cross-file patient coverage
+
+clinical_unique <- unique(
+  na.omit(clinical_ids)
+)
+
+inflammatory_unique <- unique(
+  na.omit(inflammatory_ids)
+)
+
+otu_unique <- unique(
+  na.omit(otu_ids)
+)
+
+patient_coverage <- tibble(
+  Indicator = c(
+    "Patients in clinical dataset",
+    "Patients in inflammatory dataset",
+    "Patients in OTU dataset",
+    "Patients represented in all three datasets",
+    "Clinical patients absent from inflammatory",
+    "Clinical patients absent from OTU",
+    "Inflammatory patients absent from clinical",
+    "OTU patients absent from clinical",
+    "Inflammatory patients absent from OTU",
+    "OTU patients absent from inflammatory"
+  ),
+  N = c(
+    length(clinical_unique),
+    length(inflammatory_unique),
+    length(otu_unique),
+    length(
+      Reduce(
+        intersect,
+        list(
+          clinical_unique,
+          inflammatory_unique,
+          otu_unique
+        )
+      )
+    ),
+    length(setdiff(
+      clinical_unique,
+      inflammatory_unique
+    )),
+    length(setdiff(
+      clinical_unique,
+      otu_unique
+    )),
+    length(setdiff(
+      inflammatory_unique,
+      clinical_unique
+    )),
+    length(setdiff(
+      otu_unique,
+      clinical_unique
+    )),
+    length(setdiff(
+      inflammatory_unique,
+      otu_unique
+    )),
+    length(setdiff(
+      otu_unique,
+      inflammatory_unique
+    ))
+  )
+)
+
+print(patient_coverage, n = Inf)
+
+```
+
+```{r}
+
+# 9.2 Identify patients without specimen records
+
+patients_without_specimens <- tibble(
+  patient_ID = clinical_unique,
+  Has_inflammatory = clinical_unique %in% inflammatory_unique,
+  Has_OTU = clinical_unique %in% otu_unique
+) %>%
+  filter(!Has_inflammatory | !Has_OTU)
+
+print(patients_without_specimens)
+```
+```{r specimen_identifier_audit}
+
+# 10. Specimen-level identifier audit
+
+inflammatory_specimen_ids <- clean_id(
+  inflammatory$specimen_name
+)
+
+otu_specimen_ids <- clean_id(
+  otu$specimen
+)
+
+specimen_id_summary <- function(ids, dataset_name) {
+
+  valid_ids <- ids[!is.na(ids)]
+
+  duplicated_ids <- unique(
+    valid_ids[duplicated(valid_ids)]
+  )
+
+  tibble(
+    Dataset = dataset_name,
+    Total_rows = length(ids),
+    Missing_specimen_ID = sum(is.na(ids)),
+    Unique_specimen_IDs = n_distinct(valid_ids),
+    Duplicated_IDs = length(duplicated_ids),
+    Rows_involved_in_duplicates = sum(
+      valid_ids %in% duplicated_ids
+    ),
+    Excess_duplicate_rows = sum(
+      duplicated(valid_ids)
+    )
+  )
+}
+
+specimen_id_audit <- bind_rows(
+  specimen_id_summary(
+    inflammatory_specimen_ids,
+    "Inflammatory"
+  ),
+  specimen_id_summary(
+    otu_specimen_ids,
+    "OTU"
+  )
+)
+
+print(specimen_id_audit, width = Inf)
+```
+
+```{r specimen_linkage_tables}
+# 10.1 Create specimen-level linkage tables
+
+inflammatory_keys <- tibble(
+  Original_row = inflammatory_prepared$original_row_positions,
+  Patient_ID = inflammatory_ids,
+  Specimen_ID = inflammatory_specimen_ids,
+  Timepoint = clean_id(inflammatory$timepoint),
+  Timepoint_character = clean_id(
+    inflammatory$timepoint_character
+  ),
+  Tissue_type = clean_id(inflammatory$tissue_type)
+)
+
+otu_keys <- tibble(
+  Original_row = otu_prepared$original_row_positions,
+  Patient_ID = otu_ids,
+  Specimen_ID = otu_specimen_ids,
+  Timepoint = clean_id(otu$timepoint),
+  Timepoint_character = clean_id(
+    otu$timepoint_character
+  ),
+  Tissue_type = clean_id(otu$tissue_type)
+)
+
+# Identify duplicated specimen IDs
+
+inflammatory_duplicates <- inflammatory_keys %>%
+  filter(!is.na(Specimen_ID)) %>%
+  add_count(Specimen_ID, name = "ID_frequency") %>%
+  filter(ID_frequency > 1)
+
+otu_duplicates <- otu_keys %>%
+  filter(!is.na(Specimen_ID)) %>%
+  add_count(Specimen_ID, name = "ID_frequency") %>%
+  filter(ID_frequency > 1)
+
+print(inflammatory_duplicates, width = Inf)
+
+print(otu_duplicates, width = Inf)
+```
+
+```{r exact_specimen_overlap}
+# 11. Exact specimen identifier overlap
+
+inflammatory_unique_specimens <- unique(
+  na.omit(inflammatory_specimen_ids)
+)
+
+otu_unique_specimens <- unique(
+  na.omit(otu_specimen_ids)
+)
+
+shared_specimen_ids <- intersect(
+  inflammatory_unique_specimens,
+  otu_unique_specimens
+)
+
+inflammatory_only_ids <- setdiff(
+  inflammatory_unique_specimens,
+  otu_unique_specimens
+)
+
+otu_only_ids <- setdiff(
+  otu_unique_specimens,
+  inflammatory_unique_specimens
+)
+
+specimen_overlap <- tibble(
+  Indicator = c(
+    "Unique inflammatory specimen IDs",
+    "Unique OTU specimen IDs",
+    "Shared specimen IDs",
+    "Inflammatory-only specimen IDs",
+    "OTU-only specimen IDs"
+  ),
+  N = c(
+    length(inflammatory_unique_specimens),
+    length(otu_unique_specimens),
+    length(shared_specimen_ids),
+    length(inflammatory_only_ids),
+    length(otu_only_ids)
+  )
+)
+
+print(specimen_overlap, n = Inf)
+
+specimen_overlap_rates <- tibble(
+  Dataset = c("Inflammatory", "OTU"),
+  Unique_IDs = c(
+    length(inflammatory_unique_specimens),
+    length(otu_unique_specimens)
+  ),
+  Shared_IDs = length(shared_specimen_ids)
+) %>%
+  mutate(
+    Percentage_shared = round(
+      100 * Shared_IDs / Unique_IDs,
+      2
+    )
+  )
+
+print(specimen_overlap_rates)
+```
+
+```{r unmatched_specimen_records}
+# 11.1 Identify unmatched specimen records
+
+inflammatory_unmatched <- inflammatory_keys %>%
+  filter(
+    !is.na(Specimen_ID),
+    Specimen_ID %in% inflammatory_only_ids
+  )
+
+otu_unmatched <- otu_keys %>%
+  filter(
+    !is.na(Specimen_ID),
+    Specimen_ID %in% otu_only_ids
+  )
+
+print(inflammatory_unmatched, width = Inf)
+
+print(otu_unmatched, width = Inf)
+```
+
+```{r linkage_cardinality}
+# 12. Assess linkage cardinality
+
+inflammatory_key_counts <- inflammatory_keys %>%
+  filter(!is.na(Specimen_ID)) %>%
+  count(
+    Specimen_ID,
+    name = "N_inflammatory"
+  )
+
+otu_key_counts <- otu_keys %>%
+  filter(!is.na(Specimen_ID)) %>%
+  count(
+    Specimen_ID,
+    name = "N_OTU"
+  )
+
+linkage_cardinality <- full_join(
+  inflammatory_key_counts,
+  otu_key_counts,
+  by = "Specimen_ID"
+) %>%
+  mutate(
+    N_inflammatory = replace_na(N_inflammatory, 0L),
+    N_OTU = replace_na(N_OTU, 0L),
+
+    Linkage_status = case_when(
+      N_inflammatory == 1 & N_OTU == 1 ~
+        "One-to-one",
+
+      N_inflammatory > 1 & N_OTU == 1 ~
+        "Many-to-one",
+
+      N_inflammatory == 1 & N_OTU > 1 ~
+        "One-to-many",
+
+      N_inflammatory > 1 & N_OTU > 1 ~
+        "Many-to-many",
+
+      N_OTU == 0 ~
+        "Inflammatory only",
+
+      N_inflammatory == 0 ~
+        "OTU only"
+    )
+  )
+
+cardinality_summary <- linkage_cardinality %>%
+  group_by(Linkage_status) %>%
+  summarise(
+    Unique_IDs = n(),
+    Inflammatory_rows = sum(N_inflammatory),
+    OTU_rows = sum(N_OTU),
+    .groups = "drop"
+  )
+
+print(cardinality_summary, width = Inf)
+```
+
+```{r timepoint_audit}
+# 13. Audit sampling timepoint coding
+
+timepoint_distribution <- bind_rows(
+
+  inflammatory_keys %>%
+    count(Timepoint, Timepoint_character) %>%
+    mutate(Dataset = "Inflammatory"),
+
+  otu_keys %>%
+    count(Timepoint, Timepoint_character) %>%
+    mutate(Dataset = "OTU")
+
+) %>%
+  select(Dataset, everything())
+
+print(
+  timepoint_distribution,
+  n = Inf,
+  width = Inf
+)
+```
+
+```{r standardize_timepoints}
+# 13.1 Standardize sampling timepoint codes
+
+standardize_timepoint <- function(x) {
+
+  x <- tolower(trimws(x))
+
+  case_when(
+    x %in% c("one", "1") ~ "1",
+    x %in% c("two", "2") ~ "2",
+    x %in% c("three", "3") ~ "3",
+    x %in% c("four", "4") ~ "4",
+    x %in% c("five", "5") ~ "5",
+    x %in% c("six", "6") ~ "6",
+    TRUE ~ NA_character_
+  )
+}
+
+inflammatory_keys <- inflammatory_keys %>%
+  mutate(
+    Timepoint_std = standardize_timepoint(Timepoint),
+    Tissue_std = tolower(trimws(Tissue_type))
+  )
+
+otu_keys <- otu_keys %>%
+  mutate(
+    Timepoint_std = standardize_timepoint(Timepoint),
+    Tissue_std = tolower(trimws(Tissue_type))
+  )
+
+timepoint_standardization_audit <- bind_rows(
+
+  inflammatory_keys %>%
+    summarise(
+      Dataset = "Inflammatory",
+      Missing_original = sum(is.na(Timepoint)),
+      Unmapped_values = sum(
+        !is.na(Timepoint) & is.na(Timepoint_std)
+      )
+    ),
+
+  otu_keys %>%
+    summarise(
+      Dataset = "OTU",
+      Missing_original = sum(is.na(Timepoint)),
+      Unmapped_values = sum(
+        !is.na(Timepoint) & is.na(Timepoint_std)
+      )
+    )
+)
+
+print(timepoint_standardization_audit)
+```
+
+```{r validate_exact_matches}
+# 14. Validate exact one-to-one matches
+
+one_to_one_ids <- linkage_cardinality %>%
+  filter(Linkage_status == "One-to-one") %>%
+  pull(Specimen_ID)
+
+exact_matches <- inner_join(
+
+  inflammatory_keys %>%
+    filter(Specimen_ID %in% one_to_one_ids),
+
+  otu_keys %>%
+    filter(Specimen_ID %in% one_to_one_ids),
+
+  by = "Specimen_ID",
+
+  suffix = c("_inf", "_otu")
+)
+
+stopifnot(
+  nrow(exact_matches) == length(one_to_one_ids)
+)
+
+exact_matches <- exact_matches %>%
+  mutate(
+
+    Patient_match =
+      Patient_ID_inf == Patient_ID_otu,
+
+    Timepoint_match =
+      Timepoint_std_inf == Timepoint_std_otu,
+
+    Tissue_match =
+      Tissue_std_inf == Tissue_std_otu,
+
+    Fully_concordant =
+      Patient_match &
+      Timepoint_match &
+      Tissue_match
+  )
+
+metadata_concordance <- exact_matches %>%
+  summarise(
+
+    Total_exact_matches = n(),
+
+    Patient_agreement = sum(
+      Patient_match %in% TRUE
+    ),
+
+    Patient_disagreement = sum(
+      Patient_match %in% FALSE
+    ),
+
+    Patient_not_evaluable = sum(
+      is.na(Patient_match)
+    ),
+
+    Timepoint_agreement = sum(
+      Timepoint_match %in% TRUE
+    ),
+
+    Timepoint_disagreement = sum(
+      Timepoint_match %in% FALSE
+    ),
+
+    Timepoint_not_evaluable = sum(
+      is.na(Timepoint_match)
+    ),
+
+    Tissue_agreement = sum(
+      Tissue_match %in% TRUE
+    ),
+
+    Tissue_disagreement = sum(
+      Tissue_match %in% FALSE
+    ),
+
+    Tissue_not_evaluable = sum(
+      is.na(Tissue_match)
+    ),
+
+    Fully_concordant_matches = sum(
+      Fully_concordant %in% TRUE
+    ),
+
+    Not_fully_concordant = sum(
+      !(Fully_concordant %in% TRUE)
+    )
+  )
+
+print(metadata_concordance, width = Inf)
+```
+
+```{r metadata_discrepancies}
+# 14.1 Identify metadata inconsistencies
+
+metadata_discrepancies <- exact_matches %>%
+  filter(!(Fully_concordant %in% TRUE)) %>%
+  select(
+    Specimen_ID,
+    Original_row_inf,
+    Original_row_otu,
+    Patient_ID_inf,
+    Patient_ID_otu,
+    Timepoint_std_inf,
+    Timepoint_std_otu,
+    Tissue_std_inf,
+    Tissue_std_otu,
+    Patient_match,
+    Timepoint_match,
+    Tissue_match
+  )
+
+print(
+  metadata_discrepancies,
+  n = Inf,
+  width = Inf
+)
+```
+
+```{r standardize_specimen_identifiers}
+# 15. Standardize patient segment in specimen IDs
+
+normalize_specimen_id <- function(specimen, patient) {
+
+  if (is.na(specimen) || is.na(patient)) {
+    return(specimen)
+  }
+
+  parts <- strsplit(
+    specimen,
+    "_",
+    fixed = TRUE
+  )[[1]]
+
+  # Expected structure: prefix_patient_other_segments
+
+  if (length(parts) < 4) {
+    return(specimen)
+  }
+
+  if (!grepl("^[0-9]+$", parts[2]) ||
+      !grepl("^[0-9]+$", patient)) {
+    return(specimen)
+  }
+
+  patient_segment <- sub(
+    "^0+(?=[0-9])",
+    "",
+    parts[2],
+    perl = TRUE
+  )
+
+  patient_reference <- sub(
+    "^0+(?=[0-9])",
+    "",
+    patient,
+    perl = TRUE
+  )
+
+  # Only normalize when the embedded patient
+  # identifier agrees with the patient field
+
+  if (patient_segment == patient_reference) {
+    parts[2] <- patient_reference
+  }
+
+  paste(parts, collapse = "_")
+}
+
+inflammatory_keys <- inflammatory_keys %>%
+  mutate(
+    Specimen_ID_std = map2_chr(
+      Specimen_ID,
+      Patient_ID,
+      normalize_specimen_id
+    )
+  )
+
+otu_keys <- otu_keys %>%
+  mutate(
+    Specimen_ID_std = map2_chr(
+      Specimen_ID,
+      Patient_ID,
+      normalize_specimen_id
+    )
+  )
+
+normalization_changes <- bind_rows(
+
+  inflammatory_keys %>%
+    mutate(Dataset = "Inflammatory"),
+
+  otu_keys %>%
+    mutate(Dataset = "OTU")
+
+) %>%
+  filter(
+    !is.na(Specimen_ID),
+    Specimen_ID != Specimen_ID_std
+  ) %>%
+  select(
+    Dataset,
+    Original_row,
+    Patient_ID,
+    Specimen_ID,
+    Specimen_ID_std,
+    Timepoint_std,
+    Tissue_std
+  )
+
+print(
+  normalization_changes,
+  n = Inf,
+  width = Inf
+)
+```
+
+
+```{r normalization_collision_audit}
+# 15.1 Assess normalization-induced collisions
+
+check_collisions <- function(data, dataset_name) {
+
+  data %>%
+    filter(!is.na(Specimen_ID_std)) %>%
+    group_by(Specimen_ID_std) %>%
+    summarise(
+      N_original_IDs = n_distinct(Specimen_ID),
+      N_rows = n(),
+      .groups = "drop"
+    ) %>%
+    filter(N_original_IDs > 1) %>%
+    mutate(Dataset = dataset_name)
+}
+
+normalization_collisions <- bind_rows(
+
+  check_collisions(
+    inflammatory_keys,
+    "Inflammatory"
+  ),
+
+  check_collisions(
+    otu_keys,
+    "OTU"
+  )
+)
+
+print(
+  normalization_collisions,
+  n = Inf,
+  width = Inf
+)
+```
+
+```{r standardized_linkage_cardinality}
+# 15.2 Reassess linkage after normalization
+
+standardized_cardinality <- full_join(
+
+  inflammatory_keys %>%
+    filter(!is.na(Specimen_ID_std)) %>%
+    count(
+      Specimen_ID_std,
+      name = "N_inflammatory"
+    ),
+
+  otu_keys %>%
+    filter(!is.na(Specimen_ID_std)) %>%
+    count(
+      Specimen_ID_std,
+      name = "N_OTU"
+    ),
+
+  by = "Specimen_ID_std"
+
+) %>%
+  mutate(
+
+    N_inflammatory = replace_na(
+      N_inflammatory, 0L
+    ),
+
+    N_OTU = replace_na(
+      N_OTU, 0L
+    ),
+
+    Linkage_status = case_when(
+
+      N_inflammatory == 1 & N_OTU == 1 ~
+        "One-to-one",
+
+      N_inflammatory > 1 & N_OTU == 1 ~
+        "Many-to-one",
+
+      N_inflammatory == 1 & N_OTU > 1 ~
+        "One-to-many",
+
+      N_inflammatory > 1 & N_OTU > 1 ~
+        "Many-to-many",
+
+      N_OTU == 0 ~ "Inflammatory only",
+
+      N_inflammatory == 0 ~ "OTU only"
+    )
+  )
+
+standardized_cardinality_summary <-
+  standardized_cardinality %>%
+  group_by(Linkage_status) %>%
+  summarise(
+    Unique_IDs = n(),
+    Inflammatory_rows = sum(N_inflammatory),
+    OTU_rows = sum(N_OTU),
+    .groups = "drop"
+  )
+
+print(
+  standardized_cardinality_summary,
+  width = Inf
+)
+```
+
+```{r ambiguous_specimen_audit}
+# 16. Investigate ambiguous nasal specimens
+
+ambiguous_patient_ids <- intersect(
+  inflammatory_keys$Patient_ID[duplicated(inflammatory_keys$Specimen_ID_std) | duplicated(inflammatory_keys$Specimen_ID_std, fromLast = TRUE)],
+  otu_keys$Patient_ID
+)
+
+ambiguous_nasal_records <- bind_rows(
+
+  inflammatory_keys %>%
+    filter(
+      Patient_ID %in% ambiguous_patient_ids,
+      Tissue_std == "nasal"
+    ) %>%
+    mutate(Dataset = "Inflammatory"),
+
+  otu_keys %>%
+    filter(
+      Patient_ID %in% ambiguous_patient_ids,
+      Tissue_std == "nasal"
+    ) %>%
+    mutate(Dataset = "OTU")
+
+) %>%
+  select(
+    Dataset,
+    Original_row,
+    Patient_ID,
+    Specimen_ID,
+    Specimen_ID_std,
+    Timepoint,
+    Timepoint_std,
+    Timepoint_character,
+    Tissue_type
+  ) %>%
+  arrange(
+    Timepoint_std,
+    Dataset
+  )
+
+print(
+  ambiguous_nasal_records,
+  n = Inf,
+  width = Inf
+)
+```
+
+```{r validate_standardized_matches}
+# 17. Validate standardized one-to-one matches
+
+standardized_one_to_one_ids <-
+  standardized_cardinality %>%
+  filter(Linkage_status == "One-to-one") %>%
+  pull(Specimen_ID_std)
+
+standardized_matches <- inner_join(
+
+  inflammatory_keys %>%
+    filter(
+      Specimen_ID_std %in%
+        standardized_one_to_one_ids
+    ),
+
+  otu_keys %>%
+    filter(
+      Specimen_ID_std %in%
+        standardized_one_to_one_ids
+    ),
+
+  by = "Specimen_ID_std",
+  suffix = c("_inf", "_otu")
+)
+
+stopifnot(
+  nrow(standardized_matches) ==
+    length(standardized_one_to_one_ids)
+)
+
+standardized_matches <- standardized_matches %>%
+  mutate(
+
+    Patient_match =
+      Patient_ID_inf == Patient_ID_otu,
+
+    Timepoint_match =
+      Timepoint_std_inf == Timepoint_std_otu,
+
+    Tissue_match =
+      Tissue_std_inf == Tissue_std_otu,
+
+    Fully_concordant =
+      Patient_match &
+      Timepoint_match &
+      Tissue_match,
+
+    Linkage_method = case_when(
+
+      Specimen_ID_inf == Specimen_ID_otu ~
+        "Exact identifier",
+
+      TRUE ~ "Normalized identifier"
+    )
+  )
+standardized_metadata_audit <-
+  standardized_matches %>%
+  group_by(Linkage_method) %>%
+  summarise(
+    Total_matches = n(),
+
+    Patient_agreement =
+      sum(Patient_match %in% TRUE),
+
+    Timepoint_agreement =
+      sum(Timepoint_match %in% TRUE),
+
+    Tissue_agreement =
+      sum(Tissue_match %in% TRUE),
+
+    N_fully_concordant =
+      sum(Fully_concordant %in% TRUE),
+
+    N_not_fully_concordant =
+      sum(!(Fully_concordant %in% TRUE)),
+
+    .groups = "drop"
+  )
+
+print(standardized_metadata_audit, width = Inf)
+```
+
+```{r recovered_specimen_matches}
+# 17.1 Document matches recovered by normalization
+
+recovered_matches <- standardized_matches %>%
+  filter(
+    Linkage_method == "Normalized identifier"
+  ) %>%
+  select(
+    Original_row_inf,
+    Original_row_otu,
+    Patient_ID_inf,
+    Patient_ID_otu,
+    Specimen_ID_inf,
+    Specimen_ID_otu,
+    Specimen_ID_std,
+    Timepoint_std_inf,
+    Timepoint_std_otu,
+    Tissue_std_inf,
+    Tissue_std_otu,
+    Fully_concordant
+  )
+
+print(
+  recovered_matches,
+  n = Inf,
+  width = Inf
+)
+```
+
+```{r composite_key_audit}
+# 18. Evaluate alternative composite specimen keys
+
+audit_composite_key <- function(data, dataset) {
+
+  data %>%
+    group_by(
+      Patient_ID,
+      Timepoint_std,
+      Tissue_std
+    ) %>%
+    summarise(
+      N_specimens = n(),
+      .groups = "drop"
+    ) %>%
+    mutate(Dataset = dataset)
+}
+
+composite_key_counts <- bind_rows(
+
+  audit_composite_key(
+    inflammatory_keys,
+    "Inflammatory"
+  ),
+
+  audit_composite_key(
+    otu_keys,
+    "OTU"
+  )
+)
+
+composite_key_summary <-
+  composite_key_counts %>%
+  group_by(Dataset) %>%
+  summarise(
+
+    Total_rows = sum(N_specimens),
+
+    Unique_combinations = n(),
+
+    Duplicated_combinations =
+      sum(N_specimens > 1),
+
+    Rows_in_duplicated_combinations =
+      sum(N_specimens[N_specimens > 1]),
+
+    .groups = "drop"
+  )
+
+print(
+  composite_key_summary,
+  width = Inf
+)
+```
+
+
+```{r duplicated_composite_keys}
+# 18.1 Identify non-unique composite keys
+
+duplicated_composite_keys <-
+  composite_key_counts %>%
+  filter(N_specimens > 1) %>%
+  arrange(
+    Patient_ID,
+    Timepoint_std,
+    Tissue_std,
+    Dataset
+  )
+
+print(
+  duplicated_composite_keys,
+  n = Inf,
+  width = Inf
+)
+```
+
+```{r unresolved_specimens}
+# 19. Identify unresolved specimen records
+
+validated_matches <- standardized_matches %>%
+  filter(Fully_concordant %in% TRUE)
+
+unresolved_inflammatory <-
+  inflammatory_keys %>%
+  anti_join(
+
+    validated_matches %>%
+      select(Original_row_inf),
+
+    by = c(
+      "Original_row" = "Original_row_inf"
+    )
+  )
+
+unresolved_otu <-
+  otu_keys %>%
+  anti_join(
+
+    validated_matches %>%
+      select(Original_row_otu),
+
+    by = c(
+      "Original_row" = "Original_row_otu"
+    )
+  )
+
+unresolved_records <- bind_rows(
+
+  unresolved_inflammatory %>%
+    mutate(Dataset = "Inflammatory"),
+
+  unresolved_otu %>%
+    mutate(Dataset = "OTU")
+
+) %>%
+  select(
+    Dataset,
+    Original_row,
+    Patient_ID,
+    Specimen_ID,
+    Specimen_ID_std,
+    Timepoint_std,
+    Tissue_std
+  ) %>%
+  arrange(
+    Patient_ID,
+    Timepoint_std,
+    Dataset
+  )
+
+print(
+  unresolved_records,
+  n = Inf,
+  width = Inf
+)
+```
+
+```{r candidate_specimen_matches}
+# 19.1 Identify candidate matches among unresolved records
+
+candidate_matches <- inner_join(
+
+  unresolved_inflammatory %>%
+    filter(
+      !is.na(Patient_ID),
+      !is.na(Timepoint_std),
+      !is.na(Tissue_std)
+    ),
+
+  unresolved_otu %>%
+    filter(
+      !is.na(Patient_ID),
+      !is.na(Timepoint_std),
+      !is.na(Tissue_std)
+    ),
+
+  by = c(
+    "Patient_ID",
+    "Timepoint_std",
+    "Tissue_std"
+  ),
+
+  suffix = c("_inf", "_otu")
+)
+
+candidate_matches <- candidate_matches %>%
+  group_by(Original_row_inf) %>%
+  mutate(
+    N_OTU_candidates = n()
+  ) %>%
+  ungroup() %>%
+  group_by(Original_row_otu) %>%
+  mutate(
+    N_inflammatory_candidates = n()
+  ) %>%
+  ungroup() %>%
+  mutate(
+
+    Unique_candidate =
+      N_OTU_candidates == 1 &
+      N_inflammatory_candidates == 1,
+
+    Verification_status =
+      "Pending source verification"
+  ) %>%
+  select(
+    Patient_ID,
+    Timepoint_std,
+    Tissue_std,
+    Original_row_inf,
+    Original_row_otu,
+    Specimen_ID_inf,
+    Specimen_ID_otu,
+    N_OTU_candidates,
+    N_inflammatory_candidates,
+    Unique_candidate,
+    Verification_status
+  )
+
+print(
+  candidate_matches,
+  n = Inf,
+  width = Inf
+)
+```
+
+
+```{r internal_identifier_consistency}
+# 20. Internal consistency of specimen identifiers
+
+audit_identifier_components <- function(data, dataset) {
+
+  data %>%
+    mutate(
+      Dataset = dataset,
+
+      Valid_ID_format = str_detect(
+        Specimen_ID_std,
+        regex(
+          "^R[0-9]+_[0-9]+_[0-9]+_(BAL|NASAL|TS)$",
+          ignore_case = TRUE
+        )
+      ),
+
+      Patient_from_ID = str_match(
+        Specimen_ID_std,
+        "^R[0-9]+_([0-9]+)_"
+      )[, 2],
+
+      Timepoint_from_ID = str_match(
+        Specimen_ID_std,
+        "^R[0-9]+_[0-9]+_([0-9]+)_"
+      )[, 2],
+
+      Tissue_from_ID = str_to_lower(
+        str_match(
+          Specimen_ID_std,
+          regex(
+            "_(BAL|NASAL|TS)$",
+            ignore_case = TRUE
+          )
+        )[, 2]
+      ),
+
+      Patient_consistent = if_else(
+        Valid_ID_format,
+        Patient_from_ID == Patient_ID,
+        NA
+      ),
+
+      Timepoint_consistent = if_else(
+        Valid_ID_format,
+        Timepoint_from_ID == Timepoint_std,
+        NA
+      ),
+
+      Tissue_consistent = if_else(
+        Valid_ID_format,
+        Tissue_from_ID == Tissue_std,
+        NA
+      )
+    )
+}
+
+identifier_consistency <- bind_rows(
+
+  audit_identifier_components(
+    inflammatory_keys,
+    "Inflammatory"
+  ),
+
+  audit_identifier_components(
+    otu_keys,
+    "OTU"
+  )
+)
+
+identifier_consistency_summary <-
+  identifier_consistency %>%
+  group_by(Dataset) %>%
+  summarise(
+
+    Total_records = n(),
+
+    Standard_format =
+      sum(Valid_ID_format %in% TRUE),
+
+    Nonstandard_format =
+      sum(Valid_ID_format %in% FALSE),
+
+    Patient_discrepancies =
+      sum(Patient_consistent %in% FALSE),
+
+    Timepoint_discrepancies =
+      sum(Timepoint_consistent %in% FALSE),
+
+    Tissue_discrepancies =
+      sum(Tissue_consistent %in% FALSE),
+
+    Missing_format_assessment =
+      sum(is.na(Valid_ID_format)),
+
+    Metadata_not_evaluable =
+      sum(
+        Valid_ID_format %in% TRUE &
+        (
+          is.na(Patient_consistent) |
+          is.na(Timepoint_consistent) |
+          is.na(Tissue_consistent)
+        )
+      ),
+
+    .groups = "drop"
+  )
+
+print(identifier_consistency_summary, width = Inf)
+```
+
+```{r internal_identifier_discrepancies}
+# 20.1 Identify records with internal discrepancies
+
+identifier_discrepancies <-
+  identifier_consistency %>%
+  filter(
+
+    !(Valid_ID_format %in% TRUE) |
+
+    Patient_consistent %in% FALSE |
+
+    Timepoint_consistent %in% FALSE |
+
+    Tissue_consistent %in% FALSE
+  ) %>%
+  select(
+    Dataset,
+    Original_row,
+    Specimen_ID,
+    Specimen_ID_std,
+    Patient_ID,
+    Patient_from_ID,
+    Timepoint_std,
+    Timepoint_from_ID,
+    Tissue_std,
+    Tissue_from_ID,
+    Valid_ID_format,
+    Patient_consistent,
+    Timepoint_consistent,
+    Tissue_consistent
+  ) %>%
+  arrange(
+    Patient_ID,
+    Original_row,
+    Dataset
+  )
+
+print(
+  identifier_discrepancies,
+  n = Inf,
+  width = Inf
+)
+```
+
+```{r final_linkage_summary}
+# 21. Final specimen linkage summary
+
+final_linkage_summary <- tibble(
+
+  Linkage_status = c(
+    "Exact identifier match",
+    "Normalized identifier match",
+    "Candidate match pending verification"
+  ),
+
+  N = c(
+
+    sum(
+      validated_matches$Linkage_method ==
+        "Exact identifier"
+    ),
+
+    sum(
+      validated_matches$Linkage_method ==
+        "Normalized identifier"
+    ),
+
+    sum(candidate_matches$Unique_candidate %in% TRUE)
+  )
+
+) %>%
+  mutate(
+    Percentage = round(
+      100 * N / nrow(inflammatory_keys),
+      2
+    )
+  )
+
+print(final_linkage_summary)
+
+stopifnot(
+  sum(final_linkage_summary$N) ==
+    nrow(inflammatory_keys),
+
+  nrow(inflammatory_keys) ==
+    nrow(otu_keys),
+
+  !anyDuplicated(
+    validated_matches$Original_row_inf
+  ),
+
+  !anyDuplicated(
+    validated_matches$Original_row_otu
+  )
+)
+```
+
+```{r final_linkage_map}
+# 22. Construct the validated specimen linkage map
+
+linkage_map <- validated_matches %>%
+  transmute(
+
+    Inflammatory_row = Original_row_inf,
+
+    OTU_row = Original_row_otu,
+
+    Patient_ID = Patient_ID_inf,
+
+    Inflammatory_specimen_ID = Specimen_ID_inf,
+
+    OTU_specimen_ID = Specimen_ID_otu,
+
+    Standardized_specimen_ID = Specimen_ID_std,
+
+    Timepoint = Timepoint_std_inf,
+
+    Tissue_type = Tissue_std_inf,
+
+    Linkage_method = Linkage_method,
+
+    Linkage_status =
+      "Unique match with concordant metadata"
+  )
+
+print(
+  linkage_map %>%
+    count(Linkage_method, Linkage_status),
+  width = Inf
+)
+
+stopifnot(
+  nrow(linkage_map) == nrow(validated_matches),
+
+  !anyDuplicated(linkage_map$Inflammatory_row),
+
+  !anyDuplicated(linkage_map$OTU_row)
+)
+```
+
+```{r linkage_quality_flags}
+# 22.1 Add internal consistency flags
+
+inflammatory_flags <- identifier_consistency %>%
+  filter(Dataset == "Inflammatory") %>%
+  transmute(
+
+    Inflammatory_row = Original_row,
+
+    Inflammatory_ID_format_flag =
+      !(Valid_ID_format %in% TRUE),
+
+    Inflammatory_timepoint_flag =
+      Timepoint_consistent %in% FALSE,
+
+    Inflammatory_tissue_flag =
+      Tissue_consistent %in% FALSE
+  )
+
+otu_flags <- identifier_consistency %>%
+  filter(Dataset == "OTU") %>%
+  transmute(
+
+    OTU_row = Original_row,
+
+    OTU_ID_format_flag =
+      !(Valid_ID_format %in% TRUE),
+
+    OTU_timepoint_flag =
+      Timepoint_consistent %in% FALSE,
+
+    OTU_tissue_flag =
+      Tissue_consistent %in% FALSE
+  )
+
+linkage_map <- linkage_map %>%
+  left_join(
+    inflammatory_flags,
+    by = "Inflammatory_row"
+  ) %>%
+  left_join(
+    otu_flags,
+    by = "OTU_row"
+  ) %>%
+  mutate(
+
+    Source_verification_required =
+
+      Inflammatory_ID_format_flag |
+      Inflammatory_timepoint_flag |
+      Inflammatory_tissue_flag |
+      OTU_ID_format_flag |
+      OTU_timepoint_flag |
+      OTU_tissue_flag
+  )
+
+linkage_quality_summary <- linkage_map %>%
+  count(Source_verification_required)
+
+print(linkage_quality_summary)
+
+stopifnot(
+  nrow(linkage_map) == nrow(validated_matches)
+)
+```
+
+```{r export_linkage_audit}
+# 23. Export linkage audit results
+
+dir.create(
+  "outputs/aggregate",
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+dir.create(
+  "outputs/internal",
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+# Aggregate results
+
+write_csv(
+  empty_structure_summary,
+  "outputs/aggregate/01_file_structure.csv"
+)
+
+write_csv(
+  patient_coverage,
+  "outputs/aggregate/02_patient_coverage.csv"
+)
+
+write_csv(
+  cardinality_summary,
+  "outputs/aggregate/03_original_cardinality.csv"
+)
+
+write_csv(
+  standardized_metadata_audit,
+  "outputs/aggregate/04_metadata_concordance.csv"
+)
+
+write_csv(
+  composite_key_summary,
+  "outputs/aggregate/05_composite_key_audit.csv"
+)
+
+write_csv(
+  identifier_consistency_summary,
+  "outputs/aggregate/06_internal_consistency.csv"
+)
+
+write_csv(
+  final_linkage_summary,
+  "outputs/aggregate/07_final_linkage_summary.csv"
+)
+
+write_csv(
+  linkage_quality_summary,
+  "outputs/aggregate/08_linkage_quality_flags.csv"
+)
+
+# Internal record-level results
+
+write_csv(
+  linkage_map,
+  "outputs/internal/09_specimen_linkage_map.csv"
+)
+
+write_csv(
+  candidate_matches,
+  "outputs/internal/10_candidate_matches.csv"
+)
+
+write_csv(
+  identifier_discrepancies,
+  "outputs/internal/11_identifier_discrepancies.csv"
+)
+
+write_csv(
+  normalization_changes,
+  "outputs/internal/12_normalization_changes.csv"
+)
+
+write_csv(
+  patients_without_specimens,
+  "outputs/internal/13_patients_without_specimens.csv"
+)
+
+# Computational environment
+
+capture.output(
+  sessionInfo(),
+  file = "outputs/aggregate/sessionInfo.txt"
+)
+```
+
+# Data completeness and missingness
+
+## Specimen availability by sampling timepoint and tissue type
+
+
+```{r specimen_availability}
+
+specimen_availability <- bind_rows(
+  
+  inflammatory_keys %>%
+    mutate(Dataset = "Inflammatory"),
+  
+  otu_keys %>%
+    mutate(Dataset = "Microbiological")
+  
+) %>%
+  group_by(Dataset, Timepoint_std, Tissue_std) %>%
+  summarise(
+    N_specimens = n(),
+    N_patients = n_distinct(Patient_ID, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(Dataset, Timepoint_std, Tissue_std)
+
+print(specimen_availability, n = Inf)
+
+```
+
+
+```{r specimen_availability_table}
+#24.2
+specimen_availability_table <- specimen_availability %>%
+  select(
+    Dataset,
+    Timepoint_std,
+    Tissue_std,
+    N_specimens
+  ) %>%
+  pivot_wider(
+    names_from = Tissue_std,
+    values_from = N_specimens,
+    values_fill = 0
+  ) %>%
+  mutate(
+    Total_specimens = rowSums(
+      across(-c(Dataset, Timepoint_std))
+    )
+  ) %>%
+  arrange(Dataset, Timepoint_std)
+
+print(
+  specimen_availability_table,
+  n = Inf,
+  width = Inf
+)
+
+```
+
+
+
+```{r specimen_availability_check}
+#24.3
+specimen_availability_check <- specimen_availability %>%
+  group_by(Dataset) %>%
+  summarise(
+    Total_specimens = sum(N_specimens),
+    .groups = "drop"
+  )
+
+print(specimen_availability_check)
+
+stopifnot(
+  sum(
+    specimen_availability$N_specimens[
+      specimen_availability$Dataset == "Inflammatory"
+    ]
+  ) == nrow(inflammatory_keys),
+  
+  sum(
+    specimen_availability$N_specimens[
+      specimen_availability$Dataset == "Microbiological"
+    ]
+  ) == nrow(otu_keys)
+)
+
+```
+
+
+## Patient-level coverage across sampling timepoints
+
+
+```{r patient_timepoint_coverage}
+#25.1
+patient_timepoint_coverage <- bind_rows(
+  
+  inflammatory_keys %>%
+    mutate(Dataset = "Inflammatory"),
+  
+  otu_keys %>%
+    mutate(Dataset = "Microbiological")
+  
+) %>%
+  group_by(Dataset, Timepoint_std) %>%
+  summarise(
+    N_patients = n_distinct(Patient_ID, na.rm = TRUE),
+    N_specimens = n(),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    Clinical_cohort = n_distinct(clinical_ids, na.rm = TRUE),
+    Biological_cohort = 140,
+    
+    Coverage_clinical_pct = round(
+      100 * N_patients / Clinical_cohort, 2
+    ),
+    
+    Coverage_biological_pct = round(
+      100 * N_patients / Biological_cohort, 2
+    ),
+    
+    Specimens_per_patient = round(
+      N_specimens / N_patients, 2
+    )
+  ) %>%
+  arrange(Dataset, Timepoint_std)
+
+print(
+  patient_timepoint_coverage,
+  n = Inf,
+  width = Inf
+)
+
+```
+
+
+```{r patient_timepoint_concordance}
+#25.2
+inflammatory_patient_timepoint <- inflammatory_keys %>%
+  distinct(Patient_ID, Timepoint_std) %>%
+  mutate(In_inflammatory = TRUE)
+
+otu_patient_timepoint <- otu_keys %>%
+  distinct(Patient_ID, Timepoint_std) %>%
+  mutate(In_microbiological = TRUE)
+
+patient_timepoint_concordance <- full_join(
+  
+  inflammatory_patient_timepoint,
+  otu_patient_timepoint,
+  
+  by = c("Patient_ID", "Timepoint_std")
+  
+) %>%
+  mutate(
+    In_inflammatory = replace_na(In_inflammatory, FALSE),
+    In_microbiological = replace_na(In_microbiological, FALSE)
+  ) %>%
+  group_by(Timepoint_std) %>%
+  summarise(
+    In_both = sum(
+      In_inflammatory & In_microbiological
+    ),
+    
+    Inflammatory_only = sum(
+      In_inflammatory & !In_microbiological
+    ),
+    
+    Microbiological_only = sum(
+      !In_inflammatory & In_microbiological
+    ),
+    
+    Total_unique_patients = n(),
+    
+    Concordance_pct = round(
+      100 * In_both / Total_unique_patients, 2
+    ),
+    
+    .groups = "drop"
+  ) %>%
+  arrange(Timepoint_std)
+
+print(
+  patient_timepoint_concordance,
+  n = Inf,
+  width = Inf
+)
+
+```
+
+
+```{r longitudinal_patient_coverage}
+#25.3
+patient_sampling_frequency <- bind_rows(
+  
+  inflammatory_keys %>%
+    mutate(Dataset = "Inflammatory"),
+  
+  otu_keys %>%
+    mutate(Dataset = "Microbiological")
+  
+) %>%
+  group_by(Dataset, Patient_ID) %>%
+  summarise(
+    N_timepoints = n_distinct(
+      Timepoint_std,
+      na.rm = TRUE
+    ),
+    N_specimens = n(),
+    .groups = "drop"
+  )
+
+longitudinal_coverage_summary <- patient_sampling_frequency %>%
+  group_by(Dataset, N_timepoints) %>%
+  summarise(
+    N_patients = n(),
+    .groups = "drop"
+  ) %>%
+  group_by(Dataset) %>%
+  mutate(
+    Percentage = round(
+      100 * N_patients / sum(N_patients), 2
+    )
+  ) %>%
+  ungroup() %>%
+  arrange(Dataset, N_timepoints)
+
+print(
+  longitudinal_coverage_summary,
+  n = Inf,
+  width = Inf
+)
+
+```
+
+## Specimen availability within patient-timepoint combinations
+
+
+```{r patient_timepoint_specimen_availability}
+#26
+patient_timepoint_specimens <- bind_rows(
+  
+  inflammatory_keys %>%
+    mutate(Dataset = "Inflammatory"),
+  
+  otu_keys %>%
+    mutate(Dataset = "Microbiological")
+  
+) %>%
+  group_by(Dataset, Patient_ID, Timepoint_std) %>%
+  summarise(
+    Has_BAL = any(Tissue_std == "bal", na.rm = TRUE),
+    Has_Nasal = any(Tissue_std == "nasal", na.rm = TRUE),
+    Has_TS = any(Tissue_std == "ts", na.rm = TRUE),
+    N_specimen_records = n(),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    N_specimen_types = Has_BAL + Has_Nasal + Has_TS,
+    
+    All_three_types = N_specimen_types == 3
+  )
+
+specimen_type_coverage <- patient_timepoint_specimens %>%
+  group_by(Dataset, Timepoint_std) %>%
+  summarise(
+    N_patients = n(),
+    BAL_available = sum(Has_BAL),
+    Nasal_available = sum(Has_Nasal),
+    TS_available = sum(Has_TS),
+    All_three_available = sum(All_three_types),
+    All_three_pct = round(
+      100 * sum(All_three_types) / n(), 2
+    ),
+    .groups = "drop"
+  )
+
+print(
+  specimen_type_coverage,
+  n = Inf,
+  width = Inf
+)
+
+```
+
+
+```{r specimen_type_availability_percentage}
+#26.2
+specimen_type_availability_pct <- specimen_type_coverage %>%
+  mutate(
+    BAL_pct = round(
+      100 * BAL_available / N_patients, 2
+    ),
+    
+    Nasal_pct = round(
+      100 * Nasal_available / N_patients, 2
+    ),
+    
+    TS_pct = round(
+      100 * TS_available / N_patients, 2
+    )
+  ) %>%
+  select(
+    Dataset,
+    Timepoint_std,
+    N_patients,
+    BAL_pct,
+    Nasal_pct,
+    TS_pct,
+    All_three_pct
+  )
+
+print(
+  specimen_type_availability_pct,
+  n = Inf,
+  width = Inf
+)
+
+```
+
+
+
+```{r specimen_availability_patterns}
+#26.3
+specimen_availability_patterns <- patient_timepoint_specimens %>%
+  mutate(
+    Availability_pattern = case_when(
+      
+      Has_BAL & Has_Nasal & Has_TS ~ "BAL + Nasal + TS",
+      
+      Has_BAL & Has_Nasal & !Has_TS ~ "BAL + Nasal",
+      
+      Has_BAL & !Has_Nasal & Has_TS ~ "BAL + TS",
+      
+      !Has_BAL & Has_Nasal & Has_TS ~ "Nasal + TS",
+      
+      Has_BAL & !Has_Nasal & !Has_TS ~ "BAL only",
+      
+      !Has_BAL & Has_Nasal & !Has_TS ~ "Nasal only",
+      
+      !Has_BAL & !Has_Nasal & Has_TS ~ "TS only",
+      
+      TRUE ~ "Other or unclassified"
+    )
+  ) %>%
+  count(
+    Dataset,
+    Timepoint_std,
+    Availability_pattern,
+    name = "N_patients"
+  ) %>%
+  group_by(Dataset, Timepoint_std) %>%
+  mutate(
+    Percentage = round(
+      100 * N_patients / sum(N_patients), 2
+    )
+  ) %>%
+  ungroup() %>%
+  arrange(
+    Dataset,
+    Timepoint_std,
+    desc(N_patients)
+  )
+
+print(
+  specimen_availability_patterns,
+  n = Inf,
+  width = Inf
+)
+
+```
+
+
+```{r overall_specimen_type_coverage}
+#26.4
+overall_specimen_type_coverage <- patient_timepoint_specimens %>%
+  count(
+    Dataset,
+    N_specimen_types,
+    name = "N_patient_timepoints"
+  ) %>%
+  group_by(Dataset) %>%
+  mutate(
+    Percentage = round(
+      100 * N_patient_timepoints /
+        sum(N_patient_timepoints), 2
+    )
+  ) %>%
+  ungroup()
+
+print(
+  overall_specimen_type_coverage,
+  n = Inf,
+  width = Inf
+)
+
+# Verify total patient-timepoint combinations
+
+patient_timepoint_check <- patient_timepoint_specimens %>%
+  group_by(Dataset) %>%
+  summarise(
+    N_patient_timepoints = n(),
+    N_specimen_records = sum(N_specimen_records),
+    .groups = "drop"
+  )
+
+print(patient_timepoint_check)
+
+stopifnot(
+  all(
+    patient_timepoint_check$N_patient_timepoints == 308
+  ),
+  all(
+    patient_timepoint_check$N_specimen_records == 875
+  )
+)
+
+```
+
+```{r specimen_availability_figure, fig.width=12, fig.height=5.5}
+
+library(ggplot2)
+library(dplyr)
+library(tidyr)
+library(patchwork)
+library(scales)
+
+# --------------------------------------------------
+# Panel A. Overall specimen type availability
+# --------------------------------------------------
+
+plot_data_A <- overall_specimen_type_coverage %>%
+  filter(Dataset == "Inflammatory") %>%
+  mutate(
+    Specimen_types = factor(
+      N_specimen_types,
+      levels = c(3, 2, 1),
+      labels = c(
+        "Three specimen types",
+        "Two specimen types",
+        "One specimen type"
+      )
+    ),
+    Proportion = N_patient_timepoints /
+      sum(N_patient_timepoints)
+  )
+
+# Dynamic legend labels
+
+legend_labels_A <- setNames(
+  paste0(
+    plot_data_A$Specimen_types,
+    ": ",
+    plot_data_A$N_patient_timepoints,
+    " (",
+    percent(plot_data_A$Proportion, accuracy = 0.1),
+    ")"
+  ),
+  as.character(plot_data_A$Specimen_types)
+)
+
+panel_A <- ggplot(
+  plot_data_A,
+  aes(
+    x = "",
+    y = Proportion,
+    fill = Specimen_types
+  )
+) +
+  geom_col(
+    width = 0.45,
+    position = position_stack(reverse = TRUE)
+  ) +
+  geom_text(
+    aes(
+      label = ifelse(
+        Proportion >= 0.10,
+        percent(Proportion, accuracy = 0.1),
+        ""
+      )
+    ),
+    position = position_stack(
+      vjust = 0.5,
+      reverse = TRUE
+    ),
+    color = "white",
+    fontface = "bold",
+    size = 4
+  ) +
+  coord_flip() +
+  scale_fill_manual(
+    values = c(
+      "Three specimen types" = "#398579",
+      "Two specimen types" = "#8CA8C1",
+      "One specimen type" = "#D5A354"
+    ),
+    labels = legend_labels_A,
+    name = NULL
+  ) +
+  scale_y_continuous(
+    labels = label_percent(),
+    breaks = seq(0, 1, 0.25),
+    expand = expansion(mult = c(0, 0))
+  ) +
+  labs(
+    title = "Overall specimen type availability",
+    subtitle = paste(
+      sum(plot_data_A$N_patient_timepoints),
+      "observed patient-timepoint combinations"
+    ),
+    x = NULL,
+    y = NULL
+  ) +
+  theme_classic(base_size = 12) +
+  theme(
+    axis.text.y = element_blank(),
+    axis.ticks.y = element_blank(),
+    axis.line.y = element_blank(),
+    legend.position = "bottom",
+    legend.direction = "vertical",
+    legend.text = element_text(size = 10),
+    plot.title = element_text(
+      face = "bold",
+      size = 12
+    ),
+    plot.subtitle = element_text(
+      size = 10,
+      color = "grey40"
+    ),
+    plot.margin = margin(10, 15, 10, 10)
+  )
+
+# --------------------------------------------------
+# Panel B. Availability by sampling timepoint
+# --------------------------------------------------
+
+plot_data_B <- specimen_type_availability_pct %>%
+  filter(Dataset == "Inflammatory") %>%
+  select(
+    Timepoint_std,
+    N_patients,
+    BAL_pct,
+    Nasal_pct,
+    TS_pct
+  ) %>%
+  pivot_longer(
+    cols = c(BAL_pct, Nasal_pct, TS_pct),
+    names_to = "Specimen_type",
+    values_to = "Availability"
+  ) %>%
+  mutate(
+    Specimen_type = factor(
+      Specimen_type,
+      levels = c("BAL_pct", "Nasal_pct", "TS_pct"),
+      labels = c("BAL", "Nasal", "TS")
+    ),
+    Timepoint_std = factor(
+      Timepoint_std,
+      levels = as.character(1:5)
+    )
+  )
+
+panel_B <- ggplot(
+  plot_data_B,
+  aes(
+    x = Timepoint_std,
+    y = Availability,
+    fill = Specimen_type
+  )
+) +
+  geom_col(
+    position = position_dodge(width = 0.8),
+    width = 0.7
+  ) +
+  scale_fill_manual(
+    values = c(
+      "BAL" = "#4477AA",
+      "Nasal" = "#66AA99",
+      "TS" = "#CC9966"
+    ),
+    name = NULL
+  ) +
+  scale_y_continuous(
+    breaks = seq(0, 100, 25),
+    labels = label_number(suffix = "%"),
+    limits = c(0, 105),
+    expand = expansion(mult = c(0, 0))
+  ) +
+  labs(
+    title = "Availability by sampling timepoint",
+    x = "Sampling timepoint",
+    y = "Specimen availability (%)"
+  ) +
+  theme_classic(base_size = 12) +
+  theme(
+    legend.position = "bottom",
+    legend.text = element_text(size = 10),
+    plot.title = element_text(
+      face = "bold",
+      size = 12
+    ),
+    panel.grid.major.y = element_line(
+      color = "grey90",
+      linewidth = 0.3
+    ),
+    plot.margin = margin(10, 10, 10, 15)
+  )
+
+# --------------------------------------------------
+# Combine panels
+# --------------------------------------------------
+
+figure_specimen_availability <-
+  (panel_A | panel_B) +
+  plot_layout(
+    widths = c(1, 1.25)
+  ) +
+  plot_annotation(
+    tag_levels = "A",
+    theme = theme(
+      plot.tag = element_text(
+        face = "bold",
+        size = 16
+      )
+    )
+  )
+
+print(figure_specimen_availability)
+
+```
+
+```{r export_specimen_availability_figure}
+
+dir.create(
+  "outputs/figures",
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+# PNG
+
+ggsave(
+  filename = "outputs/figures/Specimen_availability.png",
+  plot = figure_specimen_availability,
+  width = 12,
+  height = 5.5,
+  units = "in",
+  dpi = 600,
+  bg = "white"
+)
+
+# TIFF
+
+ggsave(
+  filename = "outputs/figures/Specimen_availability.tiff",
+  plot = figure_specimen_availability,
+  width = 12,
+  height = 5.5,
+  units = "in",
+  dpi = 600,
+  compression = "lzw",
+  bg = "white"
+)
+
+# Vector PDF
+
+ggsave(
+  filename = "outputs/figures/Specimen_availability.pdf",
+  plot = figure_specimen_availability,
+  width = 12,
+  height = 5.5,
+  units = "in",
+  bg = "white"
+)
+
+```
+
+## Completeness of inflammatory biomarker measurements
+
+
+```{r inflammatory_variable_inventory}
+#27.1
+inflammatory_variable_inventory <- tibble(
+  Variable = names(inflammatory),
+  
+  Data_type = vapply(
+    inflammatory,
+    function(x) class(x)[1],
+    character(1)
+  ),
+  
+  N_records = nrow(inflammatory),
+  
+  N_missing = vapply(
+    inflammatory,
+    function(x) {
+      sum(is.na(x) | trimws(as.character(x)) == "")
+    },
+    integer(1)
+  )
+) %>%
+  mutate(
+    N_available = N_records - N_missing,
+    
+    Missing_pct = round(
+      100 * N_missing / N_records, 2
+    ),
+    
+    Available_pct = round(
+      100 * N_available / N_records, 2
+    )
+  )
+
+print(
+  inflammatory_variable_inventory,
+  n = Inf,
+  width = Inf
+)
+
+```
+
+
+```{r identify_inflammatory_biomarkers}
+
+potential_biomarker_variables <- names(inflammatory)[
+  grepl(
+    "il.?1|il.?6|tnf|interleukin|cytokine",
+    names(inflammatory),
+    ignore.case = TRUE
+  )
+]
+
+print(potential_biomarker_variables)
+
+```
+
+
+```{r simultaneous_biomarker_availability}
+#27.3
+biomarker_variables <- c(
+  "il_1b",
+  "il_6",
+  "tnf_alpha"
+)
+
+biomarker_availability <- inflammatory %>%
+  transmute(
+    Patient_ID = clean_id(patient_id),
+    Specimen_ID = clean_id(specimen_name),
+    Timepoint_std = standardize_timepoint(timepoint),
+    Tissue_std = tolower(trimws(tissue_type)),
+
+    IL1b_available = !is_blank(il_1b),
+    IL6_available = !is_blank(il_6),
+    TNFa_available = !is_blank(tnf_alpha)
+  ) %>%
+  mutate(
+    N_biomarkers_available =
+      IL1b_available +
+      IL6_available +
+      TNFa_available,
+
+    All_biomarkers_available =
+      N_biomarkers_available == 3
+  )
+
+biomarker_availability_summary <-
+  biomarker_availability %>%
+  count(
+    N_biomarkers_available,
+    name = "N_specimens"
+  ) %>%
+  complete(
+    N_biomarkers_available = 0:3,
+    fill = list(N_specimens = 0)
+  ) %>%
+  mutate(
+    Percentage = round(
+      100 * N_specimens / sum(N_specimens),
+      2
+    )
+  )
+
+print(
+  biomarker_availability_summary,
+  n = Inf,
+  width = Inf
+)
+
+stopifnot(
+  nrow(biomarker_availability) ==
+    nrow(inflammatory)
+)
+
+```
+
+
+```{r biomarker_availability_by_tissue}
+#27.4
+biomarker_availability_by_tissue <-
+  biomarker_availability %>%
+  group_by(Tissue_std) %>%
+  summarise(
+    N_specimens = n(),
+
+    IL1b_available = sum(IL1b_available),
+    IL6_available = sum(IL6_available),
+    TNFa_available = sum(TNFa_available),
+
+    All_three_available =
+      sum(All_biomarkers_available),
+
+    None_available =
+      sum(N_biomarkers_available == 0),
+
+    .groups = "drop"
+  ) %>%
+  mutate(
+    IL1b_pct = round(
+      100 * IL1b_available / N_specimens, 2
+    ),
+
+    IL6_pct = round(
+      100 * IL6_available / N_specimens, 2
+    ),
+
+    TNFa_pct = round(
+      100 * TNFa_available / N_specimens, 2
+    ),
+
+    All_three_pct = round(
+      100 * All_three_available / N_specimens, 2
+    )
+  )
+
+print(
+  biomarker_availability_by_tissue,
+  n = Inf,
+  width = Inf
+)
+
+```
+
+
+```{r biomarker_availability_by_timepoint}
+#27.5
+biomarker_availability_by_timepoint <-
+  biomarker_availability %>%
+  group_by(Timepoint_std) %>%
+  summarise(
+    N_specimens = n(),
+
+    N_patients = n_distinct(
+      Patient_ID,
+      na.rm = TRUE
+    ),
+
+    IL1b_available = sum(IL1b_available),
+    IL6_available = sum(IL6_available),
+    TNFa_available = sum(TNFa_available),
+
+    All_three_available =
+      sum(All_biomarkers_available),
+
+    Patients_with_all_three = n_distinct(
+      Patient_ID[All_biomarkers_available],
+      na.rm = TRUE
+    ),
+
+    .groups = "drop"
+  ) %>%
+  mutate(
+    All_three_specimen_pct = round(
+      100 * All_three_available / N_specimens,
+      2
+    ),
+
+    Patient_coverage_pct = round(
+      100 * Patients_with_all_three / N_patients,
+      2
+    )
+  ) %>%
+  arrange(Timepoint_std)
+
+print(
+  biomarker_availability_by_timepoint,
+  n = Inf,
+  width = Inf
+)
+
+```
+
+
+```{r biomarker_availability_by_tissue_timepoint}
+#27.6
+biomarker_availability_by_tissue_timepoint <-
+  biomarker_availability %>%
+  group_by(Timepoint_std, Tissue_std) %>%
+  summarise(
+    N_specimens = n(),
+
+    IL1b_available = sum(IL1b_available),
+    IL6_available = sum(IL6_available),
+    TNFa_available = sum(TNFa_available),
+
+    All_three_available =
+      sum(All_biomarkers_available),
+
+    None_available =
+      sum(N_biomarkers_available == 0),
+
+    .groups = "drop"
+  ) %>%
+  mutate(
+    IL1b_pct = round(
+      100 * IL1b_available / N_specimens, 2
+    ),
+
+    IL6_pct = round(
+      100 * IL6_available / N_specimens, 2
+    ),
+
+    TNFa_pct = round(
+      100 * TNFa_available / N_specimens, 2
+    ),
+
+    All_three_pct = round(
+      100 * All_three_available / N_specimens, 2
+    )
+  ) %>%
+  arrange(Timepoint_std, Tissue_std)
+
+print(
+  biomarker_availability_by_tissue_timepoint,
+  n = Inf,
+  width = Inf
+)
+
+# Verify consistency with the original inventory
+
+stopifnot(
+  sum(
+    biomarker_availability_by_tissue_timepoint$N_specimens
+  ) == nrow(inflammatory),
+
+  sum(
+    biomarker_availability_by_tissue_timepoint$IL1b_available
+  ) == sum(!is_blank(inflammatory$il_1b)),
+
+  sum(
+    biomarker_availability_by_tissue_timepoint$IL6_available
+  ) == sum(!is_blank(inflammatory$il_6)),
+
+  sum(
+    biomarker_availability_by_tissue_timepoint$TNFa_available
+  ) == sum(!is_blank(inflammatory$tnf_alpha))
+)
+
+```
+
+
+```{r inflammatory_biomarker_value_audit}
+
+biomarker_value_audit <- inflammatory %>%
+  select(all_of(biomarker_variables)) %>%
+  pivot_longer(
+    cols = everything(),
+    names_to = "Biomarker",
+    values_to = "Raw_value"
+  ) %>%
+  mutate(
+    Raw_value = trimws(Raw_value),
+
+    Is_missing = is_blank(Raw_value),
+
+    Numeric_value = suppressWarnings(
+      as.numeric(Raw_value)
+    ),
+
+    Value_status = case_when(
+      Is_missing ~ "Missing",
+
+      is.na(Numeric_value) ~
+        "Non-numeric recorded value",
+
+      !is.finite(Numeric_value) ~
+        "Non-finite value",
+
+      Numeric_value < 0 ~
+        "Negative numeric value",
+
+      Numeric_value == 0 ~
+        "Zero numeric value",
+
+      TRUE ~ "Positive numeric value"
+    )
+  )
+
+biomarker_value_summary <- biomarker_value_audit %>%
+  count(
+    Biomarker,
+    Value_status,
+    name = "N_values"
+  ) %>%
+  group_by(Biomarker) %>%
+  mutate(
+    Percentage = round(
+      100 * N_values / sum(N_values), 2
+    )
+  ) %>%
+  ungroup()
+
+print(
+  biomarker_value_summary,
+  n = Inf,
+  width = Inf
+)
+
+# Inspect non-numeric recorded values
+
+non_numeric_biomarker_values <-
+  biomarker_value_audit %>%
+  filter(
+    Value_status == "Non-numeric recorded value"
+  ) %>%
+  count(
+    Biomarker,
+    Raw_value,
+    sort = TRUE
+  )
+
+print(
+  non_numeric_biomarker_values,
+  n = Inf,
+  width = Inf
+)
+
+```
+
+
+```{r overall_patient_biomarker_coverage}
+#27.8
+patient_biomarker_coverage <- biomarker_availability %>%
+  group_by(Patient_ID) %>%
+  summarise(
+    N_specimen_records = n(),
+
+    N_complete_panels =
+      sum(All_biomarkers_available),
+
+    Has_biomarker_data =
+      any(All_biomarkers_available),
+
+    N_timepoints_with_biomarkers = n_distinct(
+      Timepoint_std[All_biomarkers_available],
+      na.rm = TRUE
+    ),
+
+    .groups = "drop"
+  )
+
+overall_patient_biomarker_coverage <-
+  patient_biomarker_coverage %>%
+  summarise(
+    N_biological_patients = n(),
+
+    N_patients_with_biomarkers =
+      sum(Has_biomarker_data),
+
+    N_patients_without_biomarkers =
+      sum(!Has_biomarker_data),
+
+    Biological_cohort_coverage_pct = round(
+      100 * sum(Has_biomarker_data) / n(),
+      2
+    ),
+
+    Clinical_cohort_coverage_pct = round(
+      100 * sum(Has_biomarker_data) /
+        n_distinct(clinical_ids, na.rm = TRUE),
+      2
+    )
+  )
+
+print(
+  overall_patient_biomarker_coverage,
+  width = Inf
+)
+
+```
+
+
+```{r longitudinal_biomarker_coverage}
+#27.9
+longitudinal_biomarker_coverage <-
+  patient_biomarker_coverage %>%
+  count(
+    N_timepoints_with_biomarkers,
+    name = "N_patients"
+  ) %>%
+  complete(
+    N_timepoints_with_biomarkers = 0:5,
+    fill = list(N_patients = 0)
+  ) %>%
+  mutate(
+    Percentage = round(
+      100 * N_patients / sum(N_patients),
+      2
+    )
+  ) %>%
+  arrange(N_timepoints_with_biomarkers)
+
+print(
+  longitudinal_biomarker_coverage,
+  n = Inf,
+  width = Inf
+)
+
+stopifnot(
+  sum(longitudinal_biomarker_coverage$N_patients) ==
+    nrow(patient_biomarker_coverage)
+)
+
+```
+
+```{r pneumonia_status_consistency}
+#27.10
+pneumonia_status_audit <- inflammatory %>%
+  transmute(
+    Patient_ID = clean_id(patient_id),
+    Pneumonia_status = clean_id(pneumonia)
+  ) %>%
+  group_by(Patient_ID) %>%
+  summarise(
+    N_distinct_status = n_distinct(
+      Pneumonia_status,
+      na.rm = TRUE
+    ),
+
+    Pneumonia_status = if (
+      n_distinct(
+        Pneumonia_status,
+        na.rm = TRUE
+      ) == 1
+    ) {
+      first(
+        Pneumonia_status[
+          !is.na(Pneumonia_status)
+        ]
+      )
+    } else {
+      NA_character_
+    },
+
+    .groups = "drop"
+  )
+
+print(
+  pneumonia_status_audit %>%
+    count(N_distinct_status)
+)
+
+print(
+  pneumonia_status_audit %>%
+    count(Pneumonia_status)
+)
+
+```
+
+
+```{r biomarker_coverage_by_pneumonia}
+#27.10b
+biomarker_coverage_by_pneumonia <-
+  patient_biomarker_coverage %>%
+  left_join(
+    pneumonia_status_audit,
+    by = "Patient_ID"
+  ) %>%
+  group_by(Pneumonia_status) %>%
+  summarise(
+    N_patients = n(),
+
+    N_with_biomarkers =
+      sum(Has_biomarker_data),
+
+    N_without_biomarkers =
+      sum(!Has_biomarker_data),
+
+    N_complete_panels =
+      sum(N_complete_panels),
+
+    Coverage_pct = round(
+      100 * sum(Has_biomarker_data) / n(),
+      2
+    ),
+
+    .groups = "drop"
+  )
+
+print(
+  biomarker_coverage_by_pneumonia,
+  width = Inf
+)
+
+```
+
+
+```{r nasal_biomarker_specimen_audit}
+#27.11
+nasal_biomarker_records <-
+  biomarker_availability %>%
+  filter(
+    Tissue_std == "nasal",
+    All_biomarkers_available
+  ) %>%
+  mutate(
+    Tissue_encoded_in_ID = toupper(
+      sub(
+        "^.*_",
+        "",
+        Specimen_ID
+      )
+    ),
+
+    ID_tissue_agreement =
+      Tissue_encoded_in_ID == "NASAL"
+  ) %>%
+  select(
+    Patient_ID,
+    Specimen_ID,
+    Timepoint_std,
+    Tissue_std,
+    Tissue_encoded_in_ID,
+    ID_tissue_agreement
+  )
+
+# Aggregate results
+
+nasal_biomarker_audit_summary <-
+  nasal_biomarker_records %>%
+  count(
+    Tissue_encoded_in_ID,
+    ID_tissue_agreement,
+    name = "N_records"
+  )
+
+print(
+  nasal_biomarker_audit_summary,
+  n = Inf,
+  width = Inf
+)
+
+```
+
+## Completeness of microbiological data
+
+
+```{r otu_variable_inventory}
+#28.1
+otu_variable_inventory <- tibble(
+  Position = seq_along(names(otu)),
+  Variable = names(otu)
+)
+
+# First 35 variables
+
+print(
+  head(otu_variable_inventory, 35),
+  n = Inf
+)
+
+# Last 10 variables
+
+print(
+  tail(otu_variable_inventory, 10),
+  n = Inf
+)
+
+# Identify potential OTU columns
+
+potential_otu_variables <- names(otu)[
+  grepl(
+    "^otu",
+    names(otu),
+    ignore.case = TRUE
+  )
+]
+
+cat(
+  "Total variables:",
+  ncol(otu),
+  "\n"
+)
+
+cat(
+  "Potential OTU variables:",
+  length(potential_otu_variables),
+  "\n"
+)
+
+cat(
+  "Potential metadata variables:",
+  ncol(otu) - length(potential_otu_variables),
+  "\n"
+)
+
+```
+
+
+```{r otu_metadata_inventory}
+#28.1.1
+otu_metadata_variables <- setdiff(
+  names(otu),
+  potential_otu_variables
+)
+
+print(otu_metadata_variables)
+
+cat(
+  "First OTU variables:\n"
+)
+
+print(
+  head(potential_otu_variables, 10)
+)
+
+cat(
+  "Last OTU variables:\n"
+)
+
+print(
+  tail(potential_otu_variables, 10)
+)
+
+```
+
+
+```{r otu_matrix_preparation}
+#28.2
+otu_variables <- names(otu)[
+  grepl(
+    "^Otu[0-9]+$",
+    names(otu),
+    ignore.case = TRUE
+  )
+]
+
+otu_matrix_raw <- as.matrix(
+  otu %>%
+    select(all_of(otu_variables))
+)
+
+otu_matrix_structure <- tibble(
+  N_specimens = nrow(otu_matrix_raw),
+  N_OTUs = ncol(otu_matrix_raw),
+  N_cells = length(otu_matrix_raw),
+  N_unique_OTU_names = n_distinct(otu_variables),
+  N_duplicated_OTU_names = sum(
+    duplicated(otu_variables)
+  )
+)
+
+print(
+  otu_matrix_structure,
+  width = Inf
+)
+
+stopifnot(
+  length(otu_variables) ==
+    length(potential_otu_variables),
+
+  nrow(otu_matrix_raw) == nrow(otu),
+
+  !anyDuplicated(otu_variables)
+)
+
+```
+
+
+```{r otu_abundance_format_audit}
+#28.3
+# Identify missing values before numeric conversion
+
+otu_missing_matrix <- is.na(otu_matrix_raw) |
+  trimws(otu_matrix_raw) == ""
+
+# Create an auxiliary numeric matrix
+
+otu_matrix_numeric <- matrix(
+  suppressWarnings(
+    as.numeric(otu_matrix_raw)
+  ),
+  nrow = nrow(otu_matrix_raw),
+  ncol = ncol(otu_matrix_raw),
+  dimnames = dimnames(otu_matrix_raw)
+)
+
+# Classify abundance values
+
+otu_non_numeric_matrix <-
+  !otu_missing_matrix &
+  is.na(otu_matrix_numeric) &
+  !is.nan(otu_matrix_numeric)
+
+otu_non_finite_matrix <-
+  !otu_missing_matrix &
+  (
+    is.infinite(otu_matrix_numeric) |
+    is.nan(otu_matrix_numeric)
+  )
+
+otu_valid_numeric_matrix <-
+  !otu_missing_matrix &
+  is.finite(otu_matrix_numeric)
+
+otu_value_audit <- tibble(
+  Value_status = c(
+    "Missing",
+    "Non-numeric",
+    "Non-finite",
+    "Negative",
+    "Zero",
+    "Positive"
+  ),
+
+  N_cells = c(
+    sum(otu_missing_matrix),
+
+    sum(otu_non_numeric_matrix),
+
+    sum(otu_non_finite_matrix),
+
+    sum(
+      otu_valid_numeric_matrix &
+        otu_matrix_numeric < 0,
+      na.rm = TRUE
+    ),
+
+    sum(
+      otu_valid_numeric_matrix &
+        otu_matrix_numeric == 0,
+      na.rm = TRUE
+    ),
+
+    sum(
+      otu_valid_numeric_matrix &
+        otu_matrix_numeric > 0,
+      na.rm = TRUE
+    )
+  )
+) %>%
+  mutate(
+    Percentage = round(
+      100 * N_cells /
+        length(otu_matrix_raw),
+      4
+    )
+  )
+
+print(
+  otu_value_audit,
+  n = Inf,
+  width = Inf
+)
+
+stopifnot(
+  sum(otu_value_audit$N_cells) ==
+    length(otu_matrix_raw)
+)
+
+```
+
+
+```{r otu_missingness_summary}
+#28.3.1
+otu_missingness_by_specimen <- tibble(
+  Specimen_ID = clean_id(otu$specimen),
+
+  N_missing_OTUs = rowSums(
+    otu_missing_matrix
+  ),
+
+  N_available_OTUs = ncol(otu_matrix_raw) -
+    N_missing_OTUs
+)
+
+otu_missingness_by_feature <- tibble(
+  OTU = otu_variables,
+
+  N_missing_specimens = colSums(
+    otu_missing_matrix
+  ),
+
+  N_available_specimens = nrow(otu_matrix_raw) -
+    N_missing_specimens
+)
+
+otu_missingness_summary <- tibble(
+  Indicator = c(
+    "Specimens with no missing OTU values",
+    "Specimens with at least one missing OTU value",
+    "Specimens with all OTU values missing",
+    "OTUs with no missing values",
+    "OTUs with at least one missing value",
+    "OTUs with all values missing"
+  ),
+
+  N = c(
+    sum(
+      otu_missingness_by_specimen$N_missing_OTUs == 0
+    ),
+
+    sum(
+      otu_missingness_by_specimen$N_missing_OTUs > 0
+    ),
+
+    sum(
+      otu_missingness_by_specimen$N_missing_OTUs ==
+        ncol(otu_matrix_raw)
+    ),
+
+    sum(
+      otu_missingness_by_feature$N_missing_specimens == 0
+    ),
+
+    sum(
+      otu_missingness_by_feature$N_missing_specimens > 0
+    ),
+
+    sum(
+      otu_missingness_by_feature$N_missing_specimens ==
+        nrow(otu_matrix_raw)
+    )
+  ),
+
+  Denominator = c(
+    rep(nrow(otu_matrix_raw), 3),
+    rep(ncol(otu_matrix_raw), 3)
+  )
+) %>%
+  mutate(
+    Percentage = round(
+      100 * N / Denominator,
+      2
+    )
+  )
+
+print(
+  otu_missingness_summary,
+  n = Inf,
+  width = Inf
+)
+
+```
+
+
+```{r otu_abundance_scale}
+
+otu_finite_values <- otu_matrix_numeric[
+  otu_valid_numeric_matrix
+]
+
+stopifnot(
+  length(otu_finite_values) > 0
+)
+
+otu_abundance_scale <- tibble(
+  N_numeric_values = length(
+    otu_finite_values
+  ),
+
+  Minimum = min(
+    otu_finite_values
+  ),
+
+  Maximum = max(
+    otu_finite_values
+  ),
+
+  N_integer_values = sum(
+    abs(
+      otu_finite_values -
+        round(otu_finite_values)
+    ) < 1e-8
+  ),
+
+  N_fractional_values = sum(
+    abs(
+      otu_finite_values -
+        round(otu_finite_values)
+    ) >= 1e-8
+  ),
+
+  N_values_above_one = sum(
+    otu_finite_values > 1
+  )
+)
+
+print(
+  otu_abundance_scale,
+  width = Inf
+)
+
+```
+
+## Assessment of OTU abundance distribution
+
+
+```{r otu_total_abundance}
+
+# Verify that the abundance matrix contains
+# only finite, non-negative numeric values
+
+stopifnot(
+  all(is.finite(otu_matrix_numeric)),
+  all(otu_matrix_numeric >= 0)
+)
+
+otu_specimen_metrics <- tibble(
+  Patient_ID = clean_id(otu$patient_ID),
+
+  Specimen_ID = clean_id(otu$specimen),
+
+  Timepoint_std = standardize_timepoint(
+    otu$timepoint
+  ),
+
+  Tissue_std = tolower(
+    trimws(otu$tissue_type)
+  ),
+
+  Total_abundance = rowSums(
+    otu_matrix_numeric
+  ),
+
+  N_positive_OTUs = rowSums(
+    otu_matrix_numeric > 0
+  ),
+
+  N_zero_OTUs = rowSums(
+    otu_matrix_numeric == 0
+  )
+)
+
+otu_total_abundance_summary <-
+  otu_specimen_metrics %>%
+  summarise(
+    N_specimens = n(),
+
+    Mean = mean(Total_abundance),
+
+    SD = sd(Total_abundance),
+
+    Minimum = min(Total_abundance),
+
+    Q1 = quantile(Total_abundance, 0.25),
+
+    Median = median(Total_abundance),
+
+    Q3 = quantile(Total_abundance, 0.75),
+
+    Maximum = max(Total_abundance)
+  )
+
+print(
+  otu_total_abundance_summary,
+  width = Inf
+)
+
+```
+
+```{r otu_normalization_assessment}
+
+otu_normalization_summary <-
+  otu_specimen_metrics %>%
+  summarise(
+    N_specimens = n(),
+
+    N_sum_zero = sum(
+      Total_abundance == 0
+    ),
+
+    N_sum_exactly_100 = sum(
+      Total_abundance == 100
+    ),
+
+    N_within_0_001 = sum(
+      abs(Total_abundance - 100) <= 0.001
+    ),
+
+    N_within_0_01 = sum(
+      abs(Total_abundance - 100) <= 0.01
+    ),
+
+    N_within_0_1 = sum(
+      abs(Total_abundance - 100) <= 0.1
+    ),
+
+    N_within_1 = sum(
+      abs(Total_abundance - 100) <= 1
+    ),
+
+    N_outside_1 = sum(
+      abs(Total_abundance - 100) > 1
+    ),
+
+    Maximum_absolute_deviation = max(
+      abs(Total_abundance - 100)
+    )
+  )
+
+print(
+  otu_normalization_summary,
+  width = Inf
+)
+
+```
+
+
+```{r otu_total_abundance_distribution, fig.width=8, fig.height=5}
+
+ggplot(
+  otu_specimen_metrics,
+  aes(x = Total_abundance)
+) +
+  geom_histogram(
+    bins = 40,
+    fill = "#4477AA",
+    color = "white",
+    linewidth = 0.3
+  ) +
+  geom_vline(
+    xintercept = 100,
+    linetype = "dashed",
+    color = "#B44C43",
+    linewidth = 0.8
+  ) +
+  labs(
+    title = "Distribution of total OTU abundance",
+    x = "Total abundance per specimen",
+    y = "Number of specimens"
+  ) +
+  theme_classic(base_size = 12)
+
+```
+
+
+```{r zero_abundance_specimens}
+
+zero_abundance_summary <-
+  otu_specimen_metrics %>%
+  summarise(
+    N_specimens = n(),
+
+    N_all_zero = sum(
+      N_positive_OTUs == 0
+    ),
+
+    N_with_positive_abundance = sum(
+      N_positive_OTUs > 0
+    ),
+
+    All_zero_pct = round(
+      100 * N_all_zero / N_specimens,
+      2
+    ),
+
+    Positive_abundance_pct = round(
+      100 * N_with_positive_abundance /
+        N_specimens,
+      2
+    )
+  )
+
+print(
+  zero_abundance_summary,
+  width = Inf
+)
+
+# Internal object for source verification
+
+zero_abundance_records <-
+  otu_specimen_metrics %>%
+  filter(N_positive_OTUs == 0)
+
+# Verify consistency
+
+stopifnot(
+  sum(
+    otu_specimen_metrics$N_positive_OTUs
+  ) == sum(otu_matrix_numeric > 0),
+
+  all(
+    otu_specimen_metrics$N_positive_OTUs +
+      otu_specimen_metrics$N_zero_OTUs ==
+      ncol(otu_matrix_numeric)
+  )
+)
+
+```
+
+
+```{r observed_otu_summary}
+
+observed_otu_summary <-
+  otu_specimen_metrics %>%
+  summarise(
+    N_specimens = n(),
+
+    Mean = mean(N_positive_OTUs),
+
+    SD = sd(N_positive_OTUs),
+
+    Minimum = min(N_positive_OTUs),
+
+    Q1 = quantile(N_positive_OTUs, 0.25),
+
+    Median = median(N_positive_OTUs),
+
+    Q3 = quantile(N_positive_OTUs, 0.75),
+
+    Maximum = max(N_positive_OTUs)
+  )
+
+print(
+  observed_otu_summary,
+  width = Inf
+)
+
+```
+
+
+```{r observed_otus_by_tissue}
+
+observed_otus_by_tissue <-
+  otu_specimen_metrics %>%
+  group_by(Tissue_std) %>%
+  summarise(
+    N_specimens = n(),
+
+    Mean = mean(N_positive_OTUs),
+
+    SD = sd(N_positive_OTUs),
+
+    Minimum = min(N_positive_OTUs),
+
+    Q1 = quantile(N_positive_OTUs, 0.25),
+
+    Median = median(N_positive_OTUs),
+
+    Q3 = quantile(N_positive_OTUs, 0.75),
+
+    Maximum = max(N_positive_OTUs),
+
+    .groups = "drop"
+  )
+
+print(
+  observed_otus_by_tissue,
+  n = Inf,
+  width = Inf
+)
+
+```
+
+
+```{r observed_otus_by_timepoint}
+
+observed_otus_by_timepoint <-
+  otu_specimen_metrics %>%
+  group_by(Timepoint_std) %>%
+  summarise(
+    N_specimens = n(),
+
+    Mean = mean(N_positive_OTUs),
+
+    SD = sd(N_positive_OTUs),
+
+    Minimum = min(N_positive_OTUs),
+
+    Q1 = quantile(N_positive_OTUs, 0.25),
+
+    Median = median(N_positive_OTUs),
+
+    Q3 = quantile(N_positive_OTUs, 0.75),
+
+    Maximum = max(N_positive_OTUs),
+
+    .groups = "drop"
+  ) %>%
+  arrange(Timepoint_std)
+
+print(
+  observed_otus_by_timepoint,
+  n = Inf,
+  width = Inf
+)
+
+```
+
+
+
+```{r observed_otus_by_tissue_plot, fig.width=7, fig.height=5}
+
+otu_specimen_metrics %>%
+  mutate(
+    Specimen_type = factor(
+      Tissue_std,
+      levels = c("bal", "nasal", "ts"),
+      labels = c("BAL", "Nasal", "TS")
+    )
+  ) %>%
+  ggplot(
+    aes(
+      x = Specimen_type,
+      y = N_positive_OTUs,
+      fill = Specimen_type
+    )
+  ) +
+  geom_violin(
+    trim = TRUE,
+    alpha = 0.65,
+    linewidth = 0.3
+  ) +
+  geom_boxplot(
+    width = 0.15,
+    fill = "white",
+    outlier.shape = NA,
+    linewidth = 0.4
+  ) +
+  scale_fill_manual(
+    values = c(
+      "BAL" = "#4477AA",
+      "Nasal" = "#66AA99",
+      "TS" = "#CC9966"
+    )
+  ) +
+  labs(
+    title = "Observed OTUs by specimen type",
+    x = "Specimen type",
+    y = "Number of OTUs with positive abundance"
+  ) +
+  theme_classic(base_size = 12) +
+  theme(
+    legend.position = "none",
+    plot.title = element_text(face = "bold")
+  )
+
+```
+
+
+```{r otu_feature_prevalence}
+
+otu_feature_metrics <- tibble(
+  OTU = otu_variables,
+
+  N_positive_specimens = colSums(
+    otu_matrix_numeric > 0
+  ),
+
+  N_zero_specimens = colSums(
+    otu_matrix_numeric == 0
+  ),
+
+  Prevalence_pct = 100 *
+    N_positive_specimens /
+    nrow(otu_matrix_numeric),
+
+  Mean_relative_abundance = colMeans(
+    otu_matrix_numeric
+  ),
+
+  Maximum_relative_abundance = apply(
+    otu_matrix_numeric,
+    2,
+    max
+  )
+)
+
+otu_prevalence_summary <-
+  otu_feature_metrics %>%
+  summarise(
+    N_OTUs = n(),
+
+    N_all_zero_OTUs = sum(
+      N_positive_specimens == 0
+    ),
+
+    N_detected_OTUs = sum(
+      N_positive_specimens > 0
+    ),
+
+    N_single_specimen_OTUs = sum(
+      N_positive_specimens == 1
+    ),
+
+    N_universal_OTUs = sum(
+      N_positive_specimens ==
+        nrow(otu_matrix_numeric)
+    ),
+
+    Minimum_prevalence = min(Prevalence_pct),
+
+    Q1_prevalence = quantile(
+      Prevalence_pct, 0.25
+    ),
+
+    Median_prevalence = median(
+      Prevalence_pct
+    ),
+
+    Q3_prevalence = quantile(
+      Prevalence_pct, 0.75
+    ),
+
+    Maximum_prevalence = max(
+      Prevalence_pct
+    )
+  )
+
+print(
+  otu_prevalence_summary,
+  width = Inf
+)
+
+stopifnot(
+  sum(
+    otu_feature_metrics$N_positive_specimens
+  ) == sum(otu_matrix_numeric > 0),
+
+  nrow(otu_feature_metrics) ==
+    ncol(otu_matrix_numeric)
+)
+
+```
+
+
+```{r otu_prevalence_categories}
+
+otu_prevalence_levels <- c(
+  "Not detected",
+  ">0 to <1%",
+  "1 to <5%",
+  "5 to <10%",
+  "10 to <25%",
+  "25 to <50%",
+  "50 to <100%",
+  "100%"
+)
+
+otu_prevalence_categories <-
+  otu_feature_metrics %>%
+  mutate(
+    Prevalence_category = case_when(
+      Prevalence_pct == 0 ~ "Not detected",
+      Prevalence_pct < 1 ~ ">0 to <1%",
+      Prevalence_pct < 5 ~ "1 to <5%",
+      Prevalence_pct < 10 ~ "5 to <10%",
+      Prevalence_pct < 25 ~ "10 to <25%",
+      Prevalence_pct < 50 ~ "25 to <50%",
+      Prevalence_pct < 100 ~ "50 to <100%",
+      TRUE ~ "100%"
+    ),
+
+    Prevalence_category = factor(
+      Prevalence_category,
+      levels = otu_prevalence_levels
+    )
+  ) %>%
+  count(
+    Prevalence_category,
+    name = "N_OTUs",
+    .drop = FALSE
+  ) %>%
+  mutate(
+    Percentage = round(
+      100 * N_OTUs / sum(N_OTUs),
+      2
+    )
+  )
+
+print(
+  otu_prevalence_categories,
+  n = Inf,
+  width = Inf
+)
+
+```
+
+
+```{r otu_prevalence_plot, fig.width=8, fig.height=5}
+
+ggplot(
+  otu_prevalence_categories,
+  aes(
+    x = Prevalence_category,
+    y = N_OTUs
+  )
+) +
+  geom_col(
+    fill = "#4477AA",
+    width = 0.7
+  ) +
+  geom_text(
+    aes(label = N_OTUs),
+    hjust = -0.15,
+    size = 3.5
+  ) +
+  coord_flip() +
+  scale_y_continuous(
+    expand = expansion(
+      mult = c(0, 0.15)
+    )
+  ) +
+  labs(
+    title = "Distribution of OTU prevalence",
+    x = "Prevalence across specimen records",
+    y = "Number of OTUs"
+  ) +
+  theme_classic(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold")
+  )
+
+```
+
+
+```{r low_otu_abundance_profiles}
+
+low_otu_profile_summary <-
+  otu_specimen_metrics %>%
+  summarise(
+    N_specimens = n(),
+
+    N_single_OTU = sum(
+      N_positive_OTUs == 1
+    ),
+
+    N_five_or_fewer = sum(
+      N_positive_OTUs <= 5
+    ),
+
+    N_ten_or_fewer = sum(
+      N_positive_OTUs <= 10
+    ),
+
+    Single_OTU_pct = round(
+      100 * N_single_OTU / N_specimens,
+      2
+    ),
+
+    Five_or_fewer_pct = round(
+      100 * N_five_or_fewer / N_specimens,
+      2
+    ),
+
+    Ten_or_fewer_pct = round(
+      100 * N_ten_or_fewer / N_specimens,
+      2
+    )
+  )
+
+print(
+  low_otu_profile_summary,
+  width = Inf
+)
+
+# Distribution by recorded specimen type
+
+low_otu_profiles_by_tissue <-
+  otu_specimen_metrics %>%
+  group_by(Tissue_std) %>%
+  summarise(
+    N_specimens = n(),
+
+    N_single_OTU = sum(
+      N_positive_OTUs == 1
+    ),
+
+    N_five_or_fewer = sum(
+      N_positive_OTUs <= 5
+    ),
+
+    N_ten_or_fewer = sum(
+      N_positive_OTUs <= 10
+    ),
+
+    Ten_or_fewer_pct = round(
+      100 * N_ten_or_fewer / N_specimens,
+      2
+    ),
+
+    .groups = "drop"
+  )
+
+print(
+  low_otu_profiles_by_tissue,
+  width = Inf
+)
+
+```
+
+
+```{r microbiological_completeness_stratified}
+
+otu_specimen_metrics <-
+  otu_specimen_metrics %>%
+  mutate(
+    N_missing_OTUs = rowSums(
+      otu_missing_matrix
+    ),
+
+    Complete_OTU_profile =
+      N_missing_OTUs == 0,
+
+    Positive_OTU_profile =
+      N_positive_OTUs > 0,
+
+    Normalized_profile =
+      abs(Total_abundance - 100) <= 0.001
+  )
+
+microbiological_completeness_stratified <-
+  otu_specimen_metrics %>%
+  group_by(
+    Timepoint_std,
+    Tissue_std
+  ) %>%
+  summarise(
+    N_specimens = n(),
+
+    N_patients = n_distinct(
+      Patient_ID
+    ),
+
+    N_complete_profiles = sum(
+      Complete_OTU_profile
+    ),
+
+    N_positive_profiles = sum(
+      Positive_OTU_profile
+    ),
+
+    N_normalized_profiles = sum(
+      Normalized_profile
+    ),
+
+    N_missing_abundance_values = sum(
+      N_missing_OTUs
+    ),
+
+    Median_positive_OTUs = median(
+      N_positive_OTUs
+    ),
+
+    Q1_positive_OTUs = quantile(
+      N_positive_OTUs, 0.25
+    ),
+
+    Q3_positive_OTUs = quantile(
+      N_positive_OTUs, 0.75
+    ),
+
+    .groups = "drop"
+  ) %>%
+  mutate(
+    Complete_profiles_pct = round(
+      100 * N_complete_profiles /
+        N_specimens,
+      2
+    ),
+
+    Positive_profiles_pct = round(
+      100 * N_positive_profiles /
+        N_specimens,
+      2
+    )
+  ) %>%
+  arrange(
+    Timepoint_std,
+    Tissue_std
+  )
+
+print(
+  microbiological_completeness_stratified,
+  n = Inf,
+  width = Inf
+)
+
+stopifnot(
+  sum(
+    microbiological_completeness_stratified$N_specimens
+  ) == nrow(otu_matrix_numeric)
+)
+
+```
+
+
+```{r consolidated_microbiological_quality}
+
+microbiological_quality_summary <- tibble(
+
+  Indicator = c(
+    "Specimen records",
+    "Unique patients",
+    "OTU features",
+    "Unique OTU identifiers",
+    "Total abundance values",
+    "Missing abundance values",
+    "Non-numeric abundance values",
+    "Non-finite abundance values",
+    "Negative abundance values",
+    "Zero abundance values",
+    "Positive abundance values",
+    "Specimens with complete OTU profiles",
+    "Specimens with positive OTU profiles",
+    "Specimens normalized to 100 (+/- 0.001)",
+    "Entirely zero-abundance specimens",
+    "OTUs with positive abundance",
+    "Entirely zero-abundance OTUs",
+    "OTUs present in one specimen",
+    "OTUs present in all specimens",
+    "Specimens with one positive OTU",
+    "Specimens with five or fewer positive OTUs",
+    "Specimens with ten or fewer positive OTUs"
+  ),
+
+  N = c(
+    nrow(otu_matrix_numeric),
+    n_distinct(otu_specimen_metrics$Patient_ID),
+    ncol(otu_matrix_numeric),
+    n_distinct(otu_variables),
+    length(otu_matrix_numeric),
+    sum(otu_missing_matrix),
+    sum(otu_non_numeric_matrix),
+    sum(otu_non_finite_matrix),
+    sum(otu_matrix_numeric < 0),
+    sum(otu_matrix_numeric == 0),
+    sum(otu_matrix_numeric > 0),
+    sum(otu_specimen_metrics$Complete_OTU_profile),
+    sum(otu_specimen_metrics$Positive_OTU_profile),
+    sum(otu_specimen_metrics$Normalized_profile),
+    sum(otu_specimen_metrics$N_positive_OTUs == 0),
+    sum(otu_feature_metrics$N_positive_specimens > 0),
+    sum(otu_feature_metrics$N_positive_specimens == 0),
+    sum(otu_feature_metrics$N_positive_specimens == 1),
+    sum(
+      otu_feature_metrics$N_positive_specimens ==
+        nrow(otu_matrix_numeric)
+    ),
+    sum(otu_specimen_metrics$N_positive_OTUs == 1),
+    sum(otu_specimen_metrics$N_positive_OTUs <= 5),
+    sum(otu_specimen_metrics$N_positive_OTUs <= 10)
+  ),
+
+  Denominator = c(
+    NA_real_,
+    NA_real_,
+    NA_real_,
+    ncol(otu_matrix_numeric),
+    NA_real_,
+    rep(length(otu_matrix_numeric), 6),
+    rep(nrow(otu_matrix_numeric), 4),
+    rep(ncol(otu_matrix_numeric), 4),
+    rep(nrow(otu_matrix_numeric), 3)
+  )
+
+) %>%
+  mutate(
+    Percentage = round(
+      100 * N / Denominator,
+      2
+    )
+  )
+
+print(
+  microbiological_quality_summary,
+  n = Inf,
+  width = Inf
+)
+
+stopifnot(
+  nrow(microbiological_quality_summary) == 22,
+  all(
+    microbiological_quality_summary$N <=
+      microbiological_quality_summary$Denominator |
+      is.na(microbiological_quality_summary$Denominator)
+  )
+)
+
+```
+
+
+```{r microbiological_internal_verification}
+
+all_zero_otu_features <-
+  otu_feature_metrics %>%
+  filter(N_positive_specimens == 0)
+
+single_specimen_otu_features <-
+  otu_feature_metrics %>%
+  filter(N_positive_specimens == 1)
+
+low_otu_specimen_records <-
+  otu_specimen_metrics %>%
+  filter(N_positive_OTUs <= 10) %>%
+  arrange(N_positive_OTUs)
+
+internal_microbiological_audit <- tibble(
+  Indicator = c(
+    "All-zero OTU features",
+    "Single-specimen OTU features",
+    "Specimens with one positive OTU",
+    "Specimens with ten or fewer positive OTUs"
+  ),
+
+  N = c(
+    nrow(all_zero_otu_features),
+    nrow(single_specimen_otu_features),
+    sum(
+      low_otu_specimen_records$N_positive_OTUs == 1
+    ),
+    nrow(low_otu_specimen_records)
+  )
+)
+
+print(internal_microbiological_audit)
+
+```
+
+
+```{r export_microbiological_audit}
+
+dir.create(
+  "outputs/aggregate",
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+dir.create(
+  "outputs/internal",
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+# Aggregate outputs
+
+write_csv(
+  microbiological_quality_summary,
+  "outputs/aggregate/28_01_microbiological_quality.csv"
+)
+
+write_csv(
+  otu_value_audit,
+  "outputs/aggregate/28_02_abundance_format.csv"
+)
+
+write_csv(
+  otu_normalization_summary,
+  "outputs/aggregate/28_03_normalization.csv"
+)
+
+write_csv(
+  observed_otu_summary,
+  "outputs/aggregate/28_04_observed_OTUs.csv"
+)
+
+write_csv(
+  observed_otus_by_tissue,
+  "outputs/aggregate/28_05_OTUs_by_tissue.csv"
+)
+
+write_csv(
+  observed_otus_by_timepoint,
+  "outputs/aggregate/28_06_OTUs_by_timepoint.csv"
+)
+
+write_csv(
+  otu_prevalence_categories,
+  "outputs/aggregate/28_07_OTU_prevalence.csv"
+)
+
+write_csv(
+  microbiological_completeness_stratified,
+  "outputs/aggregate/28_08_stratified_completeness.csv"
+)
+
+write_csv(
+  low_otu_profiles_by_tissue,
+  "outputs/aggregate/28_09_low_OTU_profiles.csv"
+)
+
+# Internal outputs
+
+write_csv(
+  all_zero_otu_features,
+  "outputs/internal/28_10_all_zero_OTUs.csv"
+)
+
+write_csv(
+  single_specimen_otu_features,
+  "outputs/internal/28_11_single_specimen_OTUs.csv"
+)
+
+write_csv(
+  low_otu_specimen_records,
+  "outputs/internal/28_12_low_OTU_specimens.csv"
+)
+
+```
+
+
+
+```{r dna_quantification_format}
+
+dna_raw <- trimws(
+  as.character(otu$Copies_ul_DNA)
+)
+
+dna_missing <- is.na(dna_raw) |
+  dna_raw == ""
+
+dna_numeric <- suppressWarnings(
+  as.numeric(dna_raw)
+)
+
+dna_quantification <- otu_specimen_metrics %>%
+  mutate(
+    DNA_raw = dna_raw,
+
+    DNA_value = dna_numeric,
+
+    DNA_status = case_when(
+      dna_missing ~ "Missing",
+
+      is.nan(DNA_value) |
+        is.infinite(DNA_value) ~ "Non-finite",
+
+      is.na(DNA_value) ~ "Non-numeric",
+
+      DNA_value < 0 ~ "Negative",
+
+      DNA_value == 0 ~ "Zero",
+
+      DNA_value > 0 ~ "Positive",
+
+      TRUE ~ "Unclassified"
+    )
+  )
+
+dna_format_summary <-
+  dna_quantification %>%
+  count(
+    DNA_status,
+    name = "N_specimens"
+  ) %>%
+  mutate(
+    Percentage = round(
+      100 * N_specimens /
+        nrow(dna_quantification),
+      2
+    )
+  )
+
+print(
+  dna_format_summary,
+  n = Inf
+)
+
+# Identify non-numeric values, if present
+
+dna_non_numeric_values <-
+  dna_quantification %>%
+  filter(DNA_status == "Non-numeric") %>%
+  count(DNA_raw, sort = TRUE)
+
+print(dna_non_numeric_values)
+
+```
+
+
+```{r dna_quantification_distribution}
+
+dna_valid <- dna_quantification %>%
+  filter(
+    DNA_status %in% c("Positive", "Zero")
+  )
+
+if (nrow(dna_valid) > 0) {
+
+  dna_distribution_summary <-
+    dna_valid %>%
+    summarise(
+      N_specimens = n(),
+      Mean = mean(DNA_value),
+      SD = sd(DNA_value),
+      Minimum = min(DNA_value),
+      Q1 = quantile(DNA_value, 0.25),
+      Median = median(DNA_value),
+      Q3 = quantile(DNA_value, 0.75),
+      Maximum = max(DNA_value)
+    )
+
+  print(
+    dna_distribution_summary,
+    width = Inf
+  )
+
+} else {
+
+  message("No valid DNA quantification values.")
+
+}
+
+```
+
+
+
+```{r dna_availability_by_tissue}
+
+dna_availability_by_tissue <-
+  dna_quantification %>%
+  group_by(Tissue_std) %>%
+  summarise(
+    N_specimens = n(),
+
+    N_available = sum(
+      DNA_status %in% c("Positive", "Zero")
+    ),
+
+    N_missing = sum(
+      DNA_status == "Missing"
+    ),
+
+    N_invalid = sum(
+      !DNA_status %in%
+        c("Positive", "Zero", "Missing")
+    ),
+
+    N_zero = sum(
+      DNA_status == "Zero"
+    ),
+
+    Availability_pct = round(
+      100 * N_available / N_specimens,
+      2
+    ),
+
+    .groups = "drop"
+  )
+
+print(
+  dna_availability_by_tissue,
+  width = Inf
+)
+
+```
+
+
+```{r dna_availability_by_timepoint}
+
+dna_availability_by_timepoint <-
+  dna_quantification %>%
+  group_by(Timepoint_std) %>%
+  summarise(
+    N_specimens = n(),
+
+    N_available = sum(
+      DNA_status %in% c("Positive", "Zero")
+    ),
+
+    N_missing = sum(
+      DNA_status == "Missing"
+    ),
+
+    N_invalid = sum(
+      !DNA_status %in%
+        c("Positive", "Zero", "Missing")
+    ),
+
+    Availability_pct = round(
+      100 * N_available / N_specimens,
+      2
+    ),
+
+    .groups = "drop"
+  )
+
+print(
+  dna_availability_by_timepoint,
+  width = Inf
+)
+
+```
+
+
+```{r dna_decimal_separator_audit}
+
+dna_decimal_audit <- tibble(
+  Raw_value = dna_raw
+) %>%
+  mutate(
+    Format = case_when(
+      is.na(Raw_value) | Raw_value == "" ~
+        "Missing",
+
+      grepl("^[+-]?[0-9]+,[0-9]+$", Raw_value) ~
+        "Comma decimal",
+
+      grepl("^[+-]?[0-9]+\\.[0-9]+$", Raw_value) ~
+        "Point decimal",
+
+      grepl("^[+-]?[0-9]+$", Raw_value) ~
+        "Integer",
+
+      TRUE ~ "Other format"
+    )
+  )
+
+dna_decimal_summary <- dna_decimal_audit %>%
+  count(Format, name = "N_records") %>%
+  mutate(
+    Percentage = round(
+      100 * N_records / nrow(dna_decimal_audit),
+      2
+    )
+  )
+
+print(dna_decimal_summary)
+
+dna_other_formats <- dna_decimal_audit %>%
+  filter(Format == "Other format") %>%
+  count(Raw_value, sort = TRUE)
+
+print(dna_other_formats)
+
+```
+
+
+```{r dna_decimal_standardization}
+
+dna_quantification <- dna_quantification %>%
+  mutate(
+    DNA_format = dna_decimal_audit$Format,
+
+    DNA_standardized = case_when(
+      DNA_format == "Comma decimal" ~
+        sub(",", ".", DNA_raw, fixed = TRUE),
+
+      DNA_format %in% c(
+        "Point decimal", "Integer"
+      ) ~ DNA_raw,
+
+      TRUE ~ NA_character_
+    ),
+
+    DNA_value = suppressWarnings(
+      as.numeric(DNA_standardized)
+    ),
+
+    DNA_status = case_when(
+      DNA_format == "Missing" ~ "Missing",
+
+      DNA_format == "Other format" ~
+        "Unrecognized format",
+
+      is.nan(DNA_value) |
+        is.infinite(DNA_value) ~ "Non-finite",
+
+      is.na(DNA_value) ~ "Non-numeric",
+
+      DNA_value < 0 ~ "Negative",
+
+      DNA_value == 0 ~ "Zero",
+
+      DNA_value > 0 ~ "Positive",
+
+      TRUE ~ "Unclassified"
+    )
+  )
+
+dna_corrected_format_summary <-
+  dna_quantification %>%
+  count(
+    DNA_status,
+    name = "N_specimens"
+  ) %>%
+  mutate(
+    Percentage = round(
+      100 * N_specimens /
+        nrow(dna_quantification),
+      2
+    )
+  )
+
+print(dna_corrected_format_summary)
+
+stopifnot(
+  nrow(dna_quantification) == nrow(otu),
+
+  sum(
+    dna_quantification$DNA_status == "Missing"
+  ) == sum(dna_missing)
+)
+
+```
+
+
+```{r dna_conversion_verification}
+
+dna_conversion_summary <-
+  dna_quantification %>%
+  summarise(
+    N_records = n(),
+
+    N_originally_non_empty = sum(
+      DNA_format != "Missing"
+    ),
+
+    N_decimal_standardized = sum(
+      DNA_format == "Comma decimal"
+    ),
+
+    N_valid_numeric = sum(
+      DNA_status %in% c("Positive", "Zero")
+    ),
+
+    N_missing = sum(
+      DNA_status == "Missing"
+    ),
+
+    N_remaining_invalid = sum(
+      !DNA_status %in%
+        c("Positive", "Zero", "Missing")
+    )
+  )
+
+print(
+  dna_conversion_summary,
+  width = Inf
+)
+
+dna_remaining_invalid <-
+  dna_quantification %>%
+  filter(
+    !DNA_status %in%
+      c("Positive", "Zero", "Missing")
+  )
+
+print(
+  dna_remaining_invalid %>%
+    count(DNA_status)
+)
+
+```
+
+```{r corrected_dna_distribution}
+
+dna_valid <- dna_quantification %>%
+  filter(
+    DNA_status %in% c("Positive", "Zero")
+  )
+
+dna_distribution_summary <- dna_valid %>%
+  summarise(
+    N_specimens = n(),
+    N_zero = sum(DNA_value == 0),
+    N_positive = sum(DNA_value > 0),
+    Mean = mean(DNA_value),
+    SD = sd(DNA_value),
+    Minimum = min(DNA_value),
+    Q1 = quantile(DNA_value, 0.25),
+    Median = median(DNA_value),
+    Q3 = quantile(DNA_value, 0.75),
+    Maximum = max(DNA_value)
+  )
+
+print(
+  dna_distribution_summary,
+  width = Inf
+)
+
+```
+
+
+```{r corrected_dna_distribution_by_tissue}
+
+dna_distribution_by_tissue <- dna_valid %>%
+  group_by(Tissue_std) %>%
+  summarise(
+    N_specimens = n(),
+    N_zero = sum(DNA_value == 0),
+    N_positive = sum(DNA_value > 0),
+    Mean = mean(DNA_value),
+    SD = sd(DNA_value),
+    Minimum = min(DNA_value),
+    Q1 = quantile(DNA_value, 0.25),
+    Median = median(DNA_value),
+    Q3 = quantile(DNA_value, 0.75),
+    Maximum = max(DNA_value),
+    .groups = "drop"
+  )
+
+print(
+  dna_distribution_by_tissue,
+  width = Inf
+)
+
+```
+
+
+```{r corrected_dna_availability_stratified}
+
+dna_availability_stratified <-
+  dna_quantification %>%
+  group_by(Timepoint_std, Tissue_std) %>%
+  summarise(
+    N_specimens = n(),
+
+    N_available = sum(
+      DNA_status %in% c("Positive", "Zero")
+    ),
+
+    N_positive = sum(
+      DNA_status == "Positive"
+    ),
+
+    N_zero = sum(
+      DNA_status == "Zero"
+    ),
+
+    N_missing = sum(
+      DNA_status == "Missing"
+    ),
+
+    N_invalid = sum(
+      !DNA_status %in%
+        c("Positive", "Zero", "Missing")
+    ),
+
+    Availability_pct = round(
+      100 * N_available / N_specimens,
+      2
+    ),
+
+    .groups = "drop"
+  ) %>%
+  arrange(Timepoint_std, Tissue_std)
+
+print(
+  dna_availability_stratified,
+  n = Inf,
+  width = Inf
+)
+
+stopifnot(
+  all(
+    dna_availability_stratified$N_available +
+      dna_availability_stratified$N_missing +
+      dna_availability_stratified$N_invalid ==
+      dna_availability_stratified$N_specimens
+  )
+)
+
+```
+
+
+```{r dna_quantification_plot, fig.width=7, fig.height=5}
+
+dna_valid %>%
+  filter(DNA_value > 0) %>%
+  mutate(
+    Specimen_type = factor(
+      Tissue_std,
+      levels = c("bal", "nasal", "ts"),
+      labels = c("BAL", "Nasal", "TS")
+    )
+  ) %>%
+  ggplot(
+    aes(
+      x = Specimen_type,
+      y = DNA_value,
+      fill = Specimen_type
+    )
+  ) +
+  geom_violin(
+    trim = TRUE,
+    alpha = 0.65,
+    linewidth = 0.3
+  ) +
+  geom_boxplot(
+    width = 0.15,
+    fill = "white",
+    outlier.shape = NA
+  ) +
+  scale_y_log10(
+    labels = scales::label_scientific()
+  ) +
+  scale_fill_manual(
+    values = c(
+      "BAL" = "#4477AA",
+      "Nasal" = "#66AA99",
+      "TS" = "#CC9966"
+    )
+  ) +
+  labs(
+    title = "Distribution of DNA quantification",
+    x = "Specimen type",
+    y = "Recorded DNA quantification (log scale)",
+    caption = "Only positive numerical values are displayed."
+  ) +
+  theme_classic(base_size = 12) +
+  theme(
+    legend.position = "none",
+    plot.title = element_text(face = "bold")
+  )
+
+```
+
+
+```{r export_dna_quantification_audit}
+
+write_csv(
+  dna_decimal_summary,
+  "outputs/aggregate/28_13_DNA_original_format.csv"
+)
+
+write_csv(
+  dna_conversion_summary,
+  "outputs/aggregate/28_14_DNA_conversion.csv"
+)
+
+write_csv(
+  dna_corrected_format_summary,
+  "outputs/aggregate/28_15_DNA_value_status.csv"
+)
+
+write_csv(
+  dna_distribution_summary,
+  "outputs/aggregate/28_16_DNA_distribution.csv"
+)
+
+write_csv(
+  dna_distribution_by_tissue,
+  "outputs/aggregate/28_17_DNA_distribution_by_tissue.csv"
+)
+
+write_csv(
+  dna_availability_stratified,
+  "outputs/aggregate/28_18_DNA_stratified_availability.csv"
+)
+
+```
+
+
+```{r identify_completeness_objects}
+
+ls(
+  pattern = paste(
+    "biomarker",
+    "inflammatory",
+    "cytokine",
+    "completeness",
+    "stratified",
+    sep = "|"
+  )
+)
+
+```
+
+
+```{r overall_biological_completeness}
+
+stopifnot("Complete_OTU_profile" %in% names(otu_specimen_metrics))
+
+overall_biological_completeness <- tibble(
+
+  Measurement = c(
+    "Microbiological OTU profile",
+    "Inflammatory cytokine panel",
+    "DNA quantification"
+  ),
+
+  N_records = c(
+    nrow(otu),
+    nrow(inflammatory),
+    nrow(dna_quantification)
+  ),
+
+  N_available = c(
+    sum(
+      otu_specimen_metrics$Complete_OTU_profile
+    ),
+
+    sum(
+      complete.cases(
+        inflammatory[, c(
+          "il_1b",
+          "il_6",
+          "tnf_alpha"
+        )]
+      ) &
+      trimws(inflammatory$il_1b) != "" &
+      trimws(inflammatory$il_6) != "" &
+      trimws(inflammatory$tnf_alpha) != "",
+      na.rm = TRUE
+    ),
+
+    sum(
+      dna_quantification$DNA_status %in%
+        c("Positive", "Zero")
+    )
+  )
+
+) %>%
+  mutate(
+    N_unavailable = N_records - N_available,
+
+    Available_pct = round(
+      100 * N_available / N_records, 2
+    ),
+
+    Unavailable_pct = round(
+      100 * N_unavailable / N_records, 2
+    )
+  )
+
+print(
+  overall_biological_completeness,
+  width = Inf
+)
+
+stopifnot(
+  all(
+    overall_biological_completeness$N_available +
+      overall_biological_completeness$N_unavailable ==
+      overall_biological_completeness$N_records
+  )
+)
+
+```
+
+```{r final_integrated_completeness_table}
+
+final_completeness_table <-
+  microbiological_completeness_stratified %>%
+  select(
+    Timepoint_std,
+    Tissue_std,
+    N_specimens,
+    N_patients,
+    N_complete_profiles
+  ) %>%
+  left_join(
+    biomarker_availability_by_tissue_timepoint %>%
+      select(
+        Timepoint_std,
+        Tissue_std,
+        N_inflammatory_records = N_specimens,
+        N_complete_cytokine_panels = All_three_available
+      ),
+    by = c("Timepoint_std", "Tissue_std")
+  ) %>%
+  left_join(
+    dna_availability_stratified %>%
+      select(
+        Timepoint_std,
+        Tissue_std,
+        N_DNA_records = N_specimens,
+        N_DNA_available = N_available
+      ),
+    by = c("Timepoint_std", "Tissue_std")
+  )
+
+stopifnot(
+  nrow(final_completeness_table) == 15,
+  !anyNA(final_completeness_table),
+  all(final_completeness_table$N_specimens ==
+        final_completeness_table$N_inflammatory_records),
+  all(final_completeness_table$N_specimens ==
+        final_completeness_table$N_DNA_records),
+  sum(final_completeness_table$N_specimens) == 875,
+  sum(final_completeness_table$N_complete_profiles) == 875,
+  sum(final_completeness_table$N_complete_cytokine_panels) == 306,
+  sum(final_completeness_table$N_DNA_available) == 532
+)
+
+final_completeness_table <-
+  final_completeness_table %>%
+  mutate(
+    OTU_complete_pct = round(
+      100 * N_complete_profiles / N_specimens, 2
+    ),
+    Cytokine_complete_pct = round(
+      100 * N_complete_cytokine_panels / N_specimens, 2
+    ),
+    DNA_available_pct = round(
+      100 * N_DNA_available / N_specimens, 2
+    )
+  ) %>%
+  select(
+    -N_inflammatory_records,
+    -N_DNA_records
+  ) %>%
+  arrange(Timepoint_std, Tissue_std)
+
+print(final_completeness_table, n = Inf, width = Inf)
+
+write_csv(
+  final_completeness_table,
+  "outputs/aggregate/29_Final_biological_completeness.csv"
+)
+
+write_csv(
+  overall_biological_completeness,
+  "outputs/aggregate/29_Overall_biological_completeness.csv"
+)
+
+capture.output(
+  sessionInfo(),
+  file = "outputs/aggregate/sessionInfo.txt"
+)
+
+```
