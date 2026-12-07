@@ -1,0 +1,4 @@
+Measurement,N_records,N_available,N_unavailable,Available_pct,Unavailable_pct
+Microbiological OTU profile,875,875,0,100,0
+Inflammatory cytokine panel,875,306,569,34.97,65.03
+DNA quantification,875,532,343,60.8,39.2

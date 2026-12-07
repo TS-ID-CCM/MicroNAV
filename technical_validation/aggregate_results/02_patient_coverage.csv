@@ -1,0 +1,11 @@
+Indicator,N
+Patients in clinical dataset,141
+Patients in inflammatory dataset,140
+Patients in OTU dataset,140
+Patients represented in all three datasets,140
+Clinical patients absent from inflammatory,1
+Clinical patients absent from OTU,1
+Inflammatory patients absent from clinical,0
+OTU patients absent from clinical,0
+Inflammatory patients absent from OTU,0
+OTU patients absent from inflammatory,0
